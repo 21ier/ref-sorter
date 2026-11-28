@@ -85,6 +85,10 @@ pending.json, seen.json, discord_state.json, display_info.json, previews/, stagi
   라벨은 임시 JSON 으로 `cmd_apply` 에 넘겨 Claude 경로와 똑같이 반영한다.
 - 자동 정리 담당: `gemini_auto_on` = ai.provider 가 gemini 이고 launchd plist 의 `--home` 이 이 라이브러리. 그러면 `ingest` 가
   `자동 정리 담당: Gemini` 줄을 찍고(JSON 은 `auto_sorter`), 예약 작업 템플릿은 그 줄을 보면 분류하지 않고 끝난다.
+- Claude 이어 받기(1.4.0): `ai.claude_backup`(`ai claude on|off`). `claude_turn` = 그 값 + `gemini_auto_on` + `ai.quota_until` 이 미래.
+  그동안 `ingest` 는 Gemini 줄 대신 `자동 정리 담당: Claude` 줄(JSON `auto_sorter: "claude"`)을 찍고, 템플릿은 그 줄이면 분류한다.
+  한도 소진 메시지·알림은 `quota_note` 하나에서 만든다. 한도가 풀리는 순간 Claude 와 Gemini 가 같은 항목을 잡아도 `apply` 는
+  잠금 안에서 대기 목록에 있는 것만 반영하므로 늦은 쪽은 "대기 목록에 없는 id" 로 건너뛴다(Gemini 한도만 조금 더 씀).
 - launchd 는 `APP_DIR` 사본을 돌린다(플러그인 폴더는 업데이트 때 바뀜). `schedule install` 이 사본을 만들고, 그 뒤로는
   `sync_app_copy` 가 매 명령마다 `ENGINE_VERSION`(같으면 내용)을 비교해 Claude 쪽 엔진이 더 새로우면 사본을 갱신한다.
 - 분류한 쪽: catalog 의 `labeled_by` (`claude` / `gemini:<모델>`) — `find --by gemini`. `ai compare` 는 Claude 가 분류한 이미지를
@@ -139,7 +143,7 @@ $RS --home "$H" ingest → 라벨 JSON 작성 → $RS --home "$H" apply labels.j
 - 기본값: 캡션 날짜+제목, 왼쪽→오른쪽 최신, 컬러·텍스처만 색 순, 단색 위주 이미지엔 색 코드, `copy`(문구·카피) 분류 포함.
 
 ## 후보
-- 하루 무료 한도는 모델마다 따로다. 한 모델 한도가 끝나면 다른 모델(Flash-Lite 등)로 이어서 정리하는 방안(제안만, 미구현)
+- 하루 무료 한도는 모델마다 따로다. 한 모델 한도가 끝나면 다른 모델(Flash-Lite 등)로 이어서 정리하는 방안(미구현 — 품질 걱정으로 1.4.0 에서 Claude 이어 받기를 택함)
 - 세로로 긴 이미지 아래 캡션이 이미지 폭에 맞춰 두 줄로 나뉨 — 다듬을 후보
 - 백업은 보드만(이미지 최대 2560px). 원본·`catalog.json` 백업 옵션
 - 아이콘(`.claude-plugin/icon.png`) — 공식 플러그인 디렉터리에 낼 때 필요

@@ -39,7 +39,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import purfile  # noqa: E402
 
-ENGINE_VERSION = "1.3.0"
+ENGINE_VERSION = "1.4.0"
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POINTER = os.environ.get("REFSORT_POINTER") or os.path.expanduser("~/.config/refsort/home")
@@ -870,7 +870,7 @@ def cmd_ingest(lib, args):
         print(json.dumps({"new": [i["id"] for i in new], "pending": pend, "duplicates": [p for _, p in dups],
                           "unsupported": unsupported, "unreadable": unreadable, "missing_sources": missing,
                           "notes": dc_notes + lib_notes, "backup": backup_notes,
-                          "auto_sorter": "gemini" if gemini_auto_on(lib) else None,
+                          "auto_sorter": "claude" if claude_turn(lib) else "gemini" if gemini_auto_on(lib) else None,
                           "moved": [i["id"] for i in moved]}, ensure_ascii=False, indent=1))
         return
     counts = {}
@@ -879,7 +879,10 @@ def cmd_ingest(lib, args):
     names = {"discord": "Discord", "library": "라이브러리 폴더", "drive": "구글 드라이브"}
     extra = ", ".join(f"{names.get(s, s)} {n}개" for s, n in counts.items() if s not in ("mac", "chat"))
     print(f"새 항목 {len(new)}개{f' ({extra})' if extra else ''} · 분류 대기 {len(pend)}개 · 중복 {len(dups)}개")
-    if gemini_auto_on(lib):
+    if claude_turn(lib):  # the scheduled-task prompt sorts on this line and skips on the Gemini one
+        at = lib.cfg["ai"]["quota_until"][5:16].replace("T", " ")
+        print(f"자동 정리 담당: Claude — 오늘 Gemini 무료 한도를 다 써서 {at}까지 예약된 Claude 실행이 대기 항목을 분류해요")
+    elif gemini_auto_on(lib):
         print("자동 정리 담당: Gemini (매시간) — 예약된 Claude 실행은 분류하지 않아도 돼요")
     for it in moved:
         print(f"  · Finder에서 옮긴 파일 반영: {it.get('title')} → {(lib.cat(it['category']) or {}).get('label')}")
@@ -2428,10 +2431,14 @@ def cmd_check(lib, args):
             warn.append("Gemini API 키가 키체인에 없어요 → `ai setup`")
         if ai.get("last_error"):
             warn.append(f"최근 자동 분류 오류: {ai['last_error']}")
-        if (ai.get("quota_until") or "") > now_iso():
+        if claude_turn(lib):
+            ok.append(f"오늘 Gemini 무료 한도를 다 써서 {ai['quota_until'][5:16].replace('T', ' ')}까지 Claude가 이어서 정리 "
+                      "(Claude 앱이 켜져 있을 때 매시간)")
+        elif (ai.get("quota_until") or "") > now_iso():
             warn.append(f"오늘 Gemini 무료 한도를 다 썼어요 → {ai['quota_until'][5:16].replace('T', ' ')} 이후 자동으로 이어서 정리")
         if gemini_auto_on(lib):
-            ok.append(f"자동 정리 담당: Gemini ({ai.get('schedule_minutes', 60)}분마다, Claude 앱 없이도 돎)")
+            ok.append(f"자동 정리 담당: Gemini ({ai.get('schedule_minutes', 60)}분마다, Claude 앱 없이도 돎)"
+                      + (" · 한도가 끝나면 Claude가 이어서" if claude_backup_on(lib) else ""))
     if os.path.exists(lib.guide_path()):
         ok.append(f"분류지침: {lib.guide_path()}")
     else:
@@ -2780,6 +2787,15 @@ def next_quota_reset():
         return (dt.datetime.now() + dt.timedelta(hours=6)).replace(microsecond=0).isoformat()
 
 
+def quota_note(lib, until, left, done=0):
+    """What happens to the waiting items once Gemini's daily free quota is used up."""
+    at = until[5:16].replace("T", " ")
+    head = "오늘 Gemini 무료 한도를 다 썼어요. " + (f"{done}개까지 정리하고, 나머지 " if done else "대기 ")
+    if claude_backup_on(lib):
+        return head + f"{left}개는 Claude가 이어서 정리해요(Claude 앱이 켜져 있으면 매시간). 앱이 꺼져 있으면 {at} 이후에 Gemini가 이어서 정리해요"
+    return head + f"{left}개는 {at} 이후에 이어서 정리해요"
+
+
 def run_autolabel(lib, limit=40):
     """Label up to `limit` pending items with Gemini and file them (apply).
     Returns (filed, notes, stop, alerts); alerts = [(kind, message)] worth a notification."""
@@ -2792,8 +2808,7 @@ def run_autolabel(lib, limit=40):
         return 0, [], False, []
     until = ai.get("quota_until")
     if until and until > now_iso():  # daily quota used up: wait for the reset instead of knocking every hour
-        return 0, [f"오늘 Gemini 무료 한도를 다 써서 {until[5:16].replace('T', ' ')} 이후에 이어서 정리해요 "
-                   f"(대기 {len(lib.pending['items'])}개)"], True, []
+        return 0, [quota_note(lib, until, len(lib.pending["items"]))], True, []
     notes, labels, stop, alerts, daily = [], [], False, [], False
     try:
         model = ai.get("model")
@@ -2808,7 +2823,7 @@ def run_autolabel(lib, limit=40):
         if e.kind == "daily":
             until = next_quota_reset()
             ai_save(lib, quota_until=until)
-            msg = f"오늘 Gemini 무료 한도를 다 썼어요. 대기 {len(lib.pending['items'])}개는 {until[5:16].replace('T', ' ')} 이후에 이어서 정리해요"
+            msg = quota_note(lib, until, len(lib.pending["items"]))
             return 0, [msg], True, [("daily", msg)]
         ai_save(lib, last_error=f"{now_iso()} {e}")
         return 0, [str(e)], True, ([("key", str(e))] if e.kind == "key" else [])
@@ -2841,9 +2856,7 @@ def run_autolabel(lib, limit=40):
                 stop = True
                 if e.kind == "daily":  # no retries: nothing changes until the reset
                     daily, until = True, next_quota_reset()
-                    left, at = len(lib.pending["items"]) - len(labels), until[5:16].replace("T", " ")
-                    msg = (f"오늘 Gemini 무료 한도를 다 썼어요. " + (f"{len(labels)}개까지 정리하고, 나머지 " if labels else "대기 ")
-                           + f"{left}개는 {at} 이후에 이어서 정리해요")
+                    msg = quota_note(lib, until, len(lib.pending["items"]) - len(labels), len(labels))
                     ai_save(lib, quota_until=until)
                     notes.append(msg)
                     alerts.append(("daily", msg))
@@ -3013,6 +3026,18 @@ def cmd_ai(lib, args):
         print(f"✓ Gemini 응답 정상 · 모델 {model}" + (" (빈 응답)" if not res.get("candidates") else ""))
     elif args.action == "compare":
         ai_compare(lib, args.limit)
+    elif args.action == "claude":
+        if not ai:
+            die("Gemini 자동 분류가 꺼져 있어요 → 먼저 `ai setup`")
+        if args.value in ("on", "off"):
+            ai_save(lib, claude_backup=True if args.value == "on" else None)
+        on = bool(lib.cfg["ai"].get("claude_backup"))
+        print(f"Gemini 한도가 끝나면 Claude가 이어서 정리: {'켜짐' if on else '꺼짐'}")
+        if on:
+            print("  매시간 Claude 예약 작업(templates/hourly-task.md)을 켜 두어야 해요. 평소에는 그 작업이 분류하지 않고 끝나고,\n"
+                  "  한도가 끝난 동안만 `ingest` 에 `자동 정리 담당: Claude` 줄이 나와 Claude가 분류해요.")
+            if not gemini_auto_on(lib):
+                print("  ! 이 라이브러리의 Gemini 매시간 실행이 없어요 → `schedule install`")
     elif args.action == "off":
         with lib.locked():
             lib.cfg.pop("ai", None)
@@ -3025,6 +3050,10 @@ def cmd_ai(lib, args):
             return
         print(f"Gemini 자동 분류: 모델 {ai.get('model', '?')} · 키 {'있음' if gemini_key() else '없음 → ai setup'}")
         print(f"마지막 실행: {(ai.get('last_run') or '-').replace('T', ' ')}")
+        print(f"한도가 끝나면 Claude가 이어서 정리: {'켜짐' if ai.get('claude_backup') else '꺼짐'} (`ai claude on|off`)")
+        if (ai.get("quota_until") or "") > now_iso():
+            print(f"하루 무료 한도 소진 → {ai['quota_until'][5:16].replace('T', ' ')}에 다시 정리"
+                  + (" (그때까지 Claude가 이어서)" if claude_turn(lib) else ""))
         resting = {m: t for m, t in (ai.get("model_skip") or {}).items() if t > now_iso()}
         if resting:
             print("잠시 쉬는 모델(응답 없음·사용 불가): " + ", ".join(f"{m}({t[5:16].replace('T', ' ')}까지)" for m, t in sorted(resting.items())))
@@ -3049,6 +3078,16 @@ def agent_home():
 def gemini_auto_on(lib):
     """True when Gemini does this library's hourly sorting (then the unattended Claude run need not)."""
     return (lib.cfg.get("ai") or {}).get("provider") == "gemini" and agent_home() == os.path.realpath(lib.home)
+
+
+def claude_backup_on(lib):
+    """Gemini sorts, and the hourly Claude run (scheduled task) takes over while Gemini's daily free quota is used up."""
+    return gemini_auto_on(lib) and bool((lib.cfg.get("ai") or {}).get("claude_backup"))
+
+
+def claude_turn(lib):
+    """True while the hourly Claude run should sort the waiting items: Gemini rests until its quota resets."""
+    return claude_backup_on(lib) and ((lib.cfg.get("ai") or {}).get("quota_until") or "") > now_iso()
 
 
 def engine_version(path):
@@ -3144,7 +3183,10 @@ def cmd_schedule(lib, args):
         except AIError as e:
             die(str(e))
         print(f"자동 정리 담당: Gemini — {minutes}분마다 + 로그인할 때 (`{AGENT_LABEL}`)\n로그: {os.path.join(lib.meta, 'auto.log')}\n"
-              "Claude 매시간 예약 작업을 쓰고 있었다면 꺼 주세요(둘 다 켜 두면 같은 사진을 두 번 분류하려 해요).")
+              + ("Gemini 한도가 끝나면 Claude가 이어서 정리해요(`ai claude on`): Claude 매시간 예약 작업은 켜 두세요."
+                 if (lib.cfg.get("ai") or {}).get("claude_backup") else
+                 "Claude 매시간 예약 작업을 쓰고 있었다면 꺼 주세요(둘 다 켜 두면 같은 사진을 두 번 분류하려 해요).\n"
+                 "Gemini 한도가 끝났을 때만 Claude가 이어 받게 하려면 `ai claude on` 후 그 작업을 켜 두세요."))
     elif args.action == "remove":
         if not os.environ.get("REFSORT_NO_LAUNCHCTL"):
             subprocess.run(["/bin/launchctl", "bootout", f"gui/{uid}/{AGENT_LABEL}"], capture_output=True)
@@ -3324,7 +3366,8 @@ def main():
     s.add_argument("--limit", type=int, default=40); s.add_argument("--log", action="store_true")
     s.add_argument("--notify", action="store_true")
     s = sub.add_parser("ai"); s.add_argument("action", nargs="?", default="status",
-                                             choices=["status", "setup", "test", "compare", "off"])
+                                             choices=["status", "setup", "test", "compare", "claude", "off"])
+    s.add_argument("value", nargs="?", choices=["on", "off"], help="ai claude on|off: Gemini 한도가 끝나면 Claude가 이어서")
     s.add_argument("--no-open", action="store_true"); s.add_argument("--limit", type=int, default=8)
     s = sub.add_parser("schedule"); s.add_argument("action", nargs="?", default="status", choices=["status", "install", "remove"])
     s.add_argument("--every", type=int, help="몇 분마다 (기본 60)")

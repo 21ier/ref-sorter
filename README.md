@@ -158,6 +158,8 @@ python3 ~/Library/Application\ Support/ref-sorter/scripts/refsort.py ai setup
 
 하루 무료 사용량을 다 쓴 거예요. 그때까지 정리된 것은 보드에 이미 들어가 있고, 나머지는 한도가 풀린 뒤(한국 시간 오후 4~5시쯤) 자동으로 이어서 정리해요.
 
+기다리기 싫다면 한도가 끝난 동안만 Claude가 이어서 정리하게 할 수 있어요. Claude에게 "Gemini 한도 다 쓰면 Claude로 넘겨줘"라고 하면 돼요(Claude 앱이 켜져 있을 때 매시간, Claude 사용량을 써요).
+
 </details>
 
 <details>
@@ -239,7 +241,7 @@ Claude 유료 요금제를 쓰고 있다면, Claude에게 말로 "정리해줘",
 | 매시간 정리 | Claude(앱이 켜져 있을 때) | Gemini(맥이 알아서, Claude 사용량 절약) |
 | 대화로 찾기·모음 보드·고치기 | 됨 | 됨 |
 
-자동 정리 담당은 **하나만** 켜요. 둘 다 같은 기준(분류지침)을 따라서 분명한 것은 거의 같게 나와요. 애매한 판단과 태그의 섬세함은 Claude가 조금 나아요.
+자동 정리 담당은 **하나만** 켜요. 예외로, 평소엔 Gemini가 하고 Gemini 하루 무료 한도가 끝난 동안만 Claude가 이어 받게 할 수 있어요(Claude에게 "Gemini 한도 다 쓰면 Claude로 넘겨줘"). 둘 다 같은 기준(분류지침)을 따라서 분명한 것은 거의 같게 나와요. 애매한 판단과 태그의 섬세함은 Claude가 조금 나아요.
 
 **설치**: 필요한 것 — Claude 데스크톱 앱, 명령어 도구(`xcode-select --install`). 터미널에서:
 

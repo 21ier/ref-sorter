@@ -39,7 +39,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import purfile  # noqa: E402
 
-ENGINE_VERSION = "1.2.3"
+ENGINE_VERSION = "1.3.0"
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POINTER = os.environ.get("REFSORT_POINTER") or os.path.expanduser("~/.config/refsort/home")
@@ -50,10 +50,12 @@ RENDER_PROFILE = os.path.expanduser("~/Library/Caches/refsort/pureref-profile")
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".heic", ".heif", ".gif", ".tif", ".tiff", ".bmp", ".avif",
              ".jp2", ".psd", ".pdf"}
 TEXT_EXT = {".txt", ".md", ".markdown"}
+VIDEO_EXT = {".mp4", ".mov", ".m4v"}  # AVFoundation can read these: a representative frame goes on the boards
 LINK_EXT = {".webloc", ".url"}
 PARTIAL_EXT = {".crdownload", ".download", ".part", ".partial", ".tmp", ".icloud"}
 SKIP_DIRS = {"_processed", "_정리됨", "_중복", "_오류"}
-MIME_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif",
+MIME_EXT = {"video/mp4": ".mp4", "video/quicktime": ".mov",
+            "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif",
             "image/heic": ".heic", "image/avif": ".avif", "image/tiff": ".tiff", "application/pdf": ".pdf"}
 
 DEFAULT_CATEGORIES = [
@@ -555,10 +557,19 @@ class Lib:
 
     # images used on boards ---------------------------------------------
     def display_file(self, it, embed=None):
-        """PNG/JPEG PureRef can show as-is: the library file when possible, else an oriented copy."""
+        """PNG/JPEG PureRef can show as-is: the library file when possible, else an oriented copy.
+        A video shows its poster (a frame with a play badge), remade from the video when it is missing."""
         src = self.p(it["file"])
         if not os.path.exists(src):
             raise RuntimeError("라이브러리 원본 파일이 없어요: " + src)
+        if it.get("kind") == "video":
+            poster = self.p(it.get("poster") or "") if it.get("poster") else poster_path(self, it["id"])
+            if not os.path.exists(poster):
+                tmp = poster + ".frame.jpg"
+                refimg("frame", src, tmp, poster)
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+            src = poster
         opts = self.cfg["boards_options"]
         if embed is None:
             embed = opts.get("images", "link") == "embed"
@@ -652,6 +663,22 @@ def _describe(lib, path, staged, kind, iid, md5, source, after_import, hint, sou
                 item["ocr"] = ocr_text(dec)[:2000]
             with open(sig_path(lib, iid), "wb") as f:
                 f.write(sig)
+    elif kind == "video":
+        frame = os.path.join(lib.meta, "staging", iid + "_frame.jpg")
+        poster = poster_path(lib, iid)
+        info = refimg("frame", staged, frame, poster)
+        try:
+            item.update(w=info["w"], h=info["h"], alpha=False, orientation=1, format="JPG", frames=1,
+                        duration=round(float(info.get("duration") or 0), 1), poster=lib.rel(poster))
+            preview = os.path.join(lib.meta, "previews", iid + ".jpg")
+            refimg("convert", frame, preview, "1024")
+            item["preview"] = lib.rel(preview)
+            item.update(analyze_colors(frame))
+            if lib.cfg.get("ocr", True):
+                item["ocr"] = ocr_text(frame)[:2000]
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(frame)
     elif kind == "text":
         item["text"] = read_text(staged)[:6000]
     elif kind == "link":
@@ -659,10 +686,23 @@ def _describe(lib, path, staged, kind, iid, md5, source, after_import, hint, sou
     return item
 
 
+def poster_path(lib, iid):
+    d = os.path.join(lib.meta, "posters")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, iid + ".jpg")
+
+
+def fmt_duration(sec):
+    sec = int(round(float(sec or 0)))
+    return f"{sec // 60}:{sec % 60:02d}" if sec else ""
+
+
 def kind_of(path):
     ext = os.path.splitext(path)[1].lower()
     if ext in IMAGE_EXT:
         return "image"
+    if ext in VIDEO_EXT:
+        return "video"
     if ext in TEXT_EXT:
         return "text"
     if ext in LINK_EXT:
@@ -676,7 +716,9 @@ def describe_pending(lib, it):
         bits.append(f'hint="{it["hint"]}"')
     if it.get("adopt_category"):
         bits.append(f"category={it['adopt_category']} (사용자가 폴더로 지정 — 바꾸지 말 것)")
-    if it["kind"] == "image":
+    if it["kind"] in ("image", "video"):
+        if it["kind"] == "video":
+            bits.append(f"영상 {fmt_duration(it.get('duration')) or '?'} (미리보기는 대표 장면)")
         bits.append(f"{it['w']}x{it['h']}")
         bits.append("tone=" + ",".join(it.get("tone_tags", [])) + f" hue={it.get('hue_name', '')}")
         if it.get("ocr"):
@@ -1162,8 +1204,8 @@ def cmd_apply(lib, args):
                     problems.append(f"{iid}: 사용자가 넣은 폴더({item['adopt_category']})를 따라요 (제안: {cid})")
                 cid = item["adopt_category"]  # the folder the user chose wins
             if not lib.cat(cid):
-                problems.append(f"{iid}: 알 수 없는 분류 '{cid}' → {'idea' if item['kind'] != 'image' else 'etc'}")
-                cid = "idea" if item["kind"] != "image" else "etc"
+                problems.append(f"{iid}: 알 수 없는 분류 '{cid}' → {'idea' if item['kind'] not in ('image', 'video') else 'etc'}")
+                cid = "idea" if item["kind"] not in ("image", "video") else "etc"
             cat = lib.cat(cid)
             title = nfc(lab.get("title") or os.path.splitext(item["original_name"])[0])[:60]
             sub = canonical_sub(lib, cid, nfc(lab.get("subcategory", "")).strip())
@@ -1280,7 +1322,7 @@ def color_codes(it):
     """Hex codes worth writing under an image: the main colours of a colour reference (컬러·텍스처),
     or the one colour an image is mostly made of. Neutral (white/grey/black) dominants are skipped."""
     pal = [p for p in it.get("palette") or [] if p.get("hex")]
-    if it.get("kind") != "image" or not pal:
+    if it.get("kind") not in ("image", "video") or not pal:
         return []
     info = []
     for p in pal:
@@ -1335,7 +1377,14 @@ def note_for(it, L, caption=None):
     return body, (w, h), "#f3efe4", "#222222"
 
 
-def caption_html(lead, title, max_units, codes=()):
+def video_link(lib, it):
+    """(duration text, file URL) of a video reference, for its caption; None for anything else."""
+    if it.get("kind") != "video":
+        return None
+    return fmt_duration(it.get("duration")), "file://" + urllib.parse.quote(os.path.abspath(lib.p(it["file"])))
+
+
+def caption_html(lead, title, max_units, codes=(), video=None):
     """Caption under an image: lead (date or category) dim, title lighter, at most two lines cut with '…',
     then colour chips with hex codes (■ #3B5BFD) when the image is mostly one colour / a colour reference."""
     max_units = max(40.0, max_units)
@@ -1366,6 +1415,11 @@ def caption_html(lead, title, max_units, codes=()):
         out.append("&nbsp;&nbsp;".join(f'<span style="color:{c}">■</span>&nbsp;<span style="color:#9a9a9a">{c}</span>'
                                        for c in chips))
         lines.append("  ".join(f"■ {c}" for c in chips))
+    if video:  # PureRef opens links in notes: this one plays the original
+        dur, url = video
+        label = "▶ 영상 열기" + (f" · {dur}" if dur else "")
+        out.append(f'<a href="{esc(url)}" style="color:#8ab4f8">{esc(label)}</a>')
+        lines.append(label)
     return "<br>".join(out), lines
 
 
@@ -1399,7 +1453,7 @@ def layout_block(cat, items, L, sub_key=None, caption_of=None, sort_key=None, ca
                                      size=(lw, lh), name=label)))
             y += lh + G
             right = max(right, lw)
-        imgs = sorted((i for i in its if i["kind"] == "image"), key=sort_key or color_key)
+        imgs = sorted((i for i in its if i["kind"] in ("image", "video")), key=sort_key or color_key)
         for row in justify(imgs, W, RH, G, L["min_aspect"]):
             row_cap = cap_h
             for it, x, w, h, crop, scale in row["tiles"]:
@@ -1407,7 +1461,7 @@ def layout_block(cat, items, L, sub_key=None, caption_of=None, sort_key=None, ca
                 if caption_of:
                     parts = caption_of(it)
                     html_, lines = caption_html(parts[0], parts[1], w / cap_scale - 24,
-                                                parts[2] if len(parts) > 2 else ())
+                                                parts[2] if len(parts) > 2 else (), parts[3] if len(parts) > 3 else None)
                     cw, ch = est_note(lines, cap_scale)
                     e["caption"] = dict(html=html_, cx=x + cw / 2, cy=y + h + ch / 2, scale=cap_scale,
                                         size=(cw, ch), name=" ".join(lines))
@@ -1416,7 +1470,7 @@ def layout_block(cat, items, L, sub_key=None, caption_of=None, sort_key=None, ca
                 right = max(right, x + w)
             y += row["h"] + row_cap + G
         x, row_h = 0.0, 0.0
-        for it in (i for i in its if i["kind"] != "image"):
+        for it in (i for i in its if i["kind"] not in ("image", "video")):
             body, (nw, nh), bg, fg = note_for(it, L, caption_of(it)[0] if caption_of else None)
             if x > 0 and x + nw > W:
                 y += row_h + G * 2
@@ -1489,9 +1543,9 @@ def caption_fn(lib):
     """(function item -> (lead, title), number of caption lines) for category boards."""
     mode = lib.cfg["boards_options"].get("captions", "date+title")
     if mode == "date":
-        return (lambda it: (short_date(item_date(it)), "", color_codes(it))), 1
+        return (lambda it: (short_date(item_date(it)), "", color_codes(it), video_link(lib, it))), 1
     if mode == "date+title":
-        return (lambda it: (short_date(item_date(it)), it.get("title", ""), color_codes(it))), 2
+        return (lambda it: (short_date(item_date(it)), it.get("title", ""), color_codes(it), video_link(lib, it))), 2
     return None, 0
 
 
@@ -1512,7 +1566,8 @@ def build_board(lib, items, path, heading=None, embed=None, timeline=False):
         blocks = [layout_block({"label": day_label(d), "color": "#2c2c2c" if n % 2 == 0 else "#353535"},
                                [i for i in items if item_date(i) == d], L, sub_key=lambda i: "",
                                caption_of=lambda i: (labels.get(i["category"], i["category"]),
-                                                     i.get("title", "") if with_title else "", color_codes(i)),
+                                                     i.get("title", "") if with_title else "", color_codes(i),
+                                                     video_link(lib, i)),
                                caption_lines=2 if with_title else 1, sort_key=time_key)
                   for n, d in enumerate(days)]
     else:
@@ -1560,7 +1615,7 @@ def build_board(lib, items, path, heading=None, embed=None, timeline=False):
             count += 1
     board.save(path)
     lib.save_display_info()
-    return count + sum(1 for i in items if i["kind"] != "image")
+    return count + sum(1 for i in items if i["kind"] not in ("image", "video"))
 
 
 def build_all(lib, quiet=False, only=None):
@@ -2103,7 +2158,7 @@ def discord_jobs(m, ch, tmpdir, notes):
         ctype = (a.get("content_type") or "").split(";")[0].strip().lower()
         if not ext and ctype in MIME_EXT:
             ext = MIME_EXT[ctype]
-        if not (ext in IMAGE_EXT or ext in TEXT_EXT or ext in LINK_EXT):
+        if not (ext in IMAGE_EXT or ext in VIDEO_EXT or ext in TEXT_EXT or ext in LINK_EXT):
             notes.append(f"Discord: 지원하지 않는 첨부라 건너뛰었어요 ({name})")
             continue
         safe = re.sub(r"[^\w.\-가-힣]+", "_", os.path.splitext(name)[0])[:50] or "file"
@@ -2627,14 +2682,16 @@ def ai_system_prompt(lib):
 
 
 def ai_item_parts(lib, it):
-    kind = {"image": "이미지", "link": "링크", "text": "메모"}.get(it["kind"], it["kind"])
+    kind = {"image": "이미지", "video": "영상(첨부한 그림은 대표 장면)", "link": "링크", "text": "메모"}.get(it["kind"], it["kind"])
     lines = ["[레퍼런스]", f"종류: {kind}", f"파일 이름: {it.get('original_name', '')}", f"들어온 곳: {it.get('source', '')}"]
     if it.get("hint"):
         lines.append(f"힌트(사용자가 함께 쓴 글이나 폴더 이름): {it['hint']}")
     cat = lib.cat(it.get("adopt_category")) if it.get("adopt_category") else None
     if cat:
         lines.append(f"사용자가 '{cat['label']}' 폴더에 직접 넣었다 → category 는 반드시 {cat['id']}")
-    if it["kind"] == "image":
+    if it["kind"] in ("image", "video"):
+        if it["kind"] == "video":
+            lines.append(f"길이: {fmt_duration(it.get('duration')) or '알 수 없음'}")
         lines.append(f"크기: {it.get('w')}x{it.get('h')} · 색: {', '.join(it.get('tone_tags', []))} {it.get('hue_name', '')}".rstrip())
         if it.get("ocr"):
             lines.append("이미지 속 글자(OCR): " + re.sub(r"\s+", " ", it["ocr"])[:600])
@@ -2643,7 +2700,7 @@ def ai_item_parts(lib, it):
     else:
         lines.append("내용: " + it.get("text", "")[:1500])
     parts = [{"text": "\n".join(lines)}]
-    preview = lib.p(it["preview"]) if it["kind"] == "image" and it.get("preview") else ""
+    preview = lib.p(it["preview"]) if it["kind"] in ("image", "video") and it.get("preview") else ""
     if preview and os.path.exists(preview):
         mime = "image/png" if preview.lower().endswith(".png") else "image/jpeg"
         with open(preview, "rb") as f:
@@ -2697,7 +2754,7 @@ def ai_label_item(lib, key, model, system, it):
 
 def ai_fallback_label(it, why):
     """When Gemini will not label an item (blocked, unreadable answer): file it under 기타 to look at later."""
-    return {"id": it["id"], "category": "etc" if it["kind"] == "image" else "idea", "subcategory": "",
+    return {"id": it["id"], "category": "etc" if it["kind"] in ("image", "video") else "idea", "subcategory": "",
             "title": os.path.splitext(it.get("original_name", ""))[0][:30] or "레퍼런스", "tags": ["확인필요"],
             "mood": [], "note": f"AI가 분류하지 못함({why})"[:200], "project": "", "by": "gemini"}
 
@@ -3179,7 +3236,8 @@ def cmd_setup(args):
 GUIDE_TEXT = """# 레퍼런스 라이브러리 사용법
 
 ## 넣는 곳
-- 맥: `{inbox}/` 에 이미지(png·jpg·webp·heic·gif·pdf …), 메모(.txt·.md), 링크(.webloc)를 넣으세요.
+- 맥: `{inbox}/` 에 이미지(png·jpg·webp·heic·gif·pdf …), 영상(mp4·mov), 메모(.txt·.md), 링크(.webloc)를 넣으세요.
+  영상은 대표 장면이 ▶ 표시와 함께 보드에 들어가고, 캡션의 '▶ 영상 열기'를 누르면 원본이 재생돼요.
   하위 폴더 이름(예: `{inbox}/브랜딩/`)은 분류 힌트로 쓰여요.
 - 라이브러리에 직접: `라이브러리/<분류>/` 폴더에 넣으면 **그 분류로** 들어가요(제목·태그는 Claude가 채움).
 - Discord: 연결한 채널에 이미지·링크·글을 올리면 📥(받음) → ✅(정리됨) 반응이 달려요.

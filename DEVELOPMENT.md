@@ -38,6 +38,14 @@ pending.json, seen.json, discord_state.json, display_info.json, previews/, stagi
 - `apply` 는 보드도 잠금 안에서 만든다. 다른 실행이 먼저 정리한 항목은 `대기 목록에 없는 id` 로 건너뛴다.
 - `build_all` 의 `state.last_build` 저장은 디스크 값에 합쳐서 쓴다(잠금 밖에서도 불릴 수 있음).
 
+### 영상 (1.3)
+- `VIDEO_EXT` = mp4·mov·m4v → kind `video`. `refimg frame <영상> <frame.jpg> <poster.jpg>`(AVFoundation)이 10% 지점(최대 3초)의 장면과
+  ▶ 배지를 얹은 포스터를 만든다. 장면으로 미리보기·OCR·색 분석, 포스터는 `.refsort/posters/<id>.jpg`.
+  item 의 `file` 은 원본 영상(라이브러리로 옮김), `w/h` 는 장면 크기, `duration`(초), `format` JPG.
+- 보드: `display_file` 이 영상이면 포스터를 쓴다(없으면 다시 만듦). 캡션에 `<a href="file://…">▶ 영상 열기 · m:ss</a>`(`video_link`).
+  픽셀 중복 검사는 하지 않는다(같은 파일은 md5 로 걸러짐). Discord 첨부도 받는다.
+- 시험: `swiftc -O -o mtv dev/make_test_video.swift && ./mtv out.mp4 3` 로 3초 영상을 만들어 인박스에 넣는다.
+
 ### 중복
 - 같은 파일(md5 앞 12자리 = id)이나 64×64 픽셀 서명이 같은 이미지(크기 같고 최대 차이 ≤ 12)는 넣지 않는다.
 - Discord 메시지는 📥 받음 · ✅ 정리됨 · 🔁 중복이라 건너뜀(config `discord.react`/`react_done`/`react_dup`). 경고에 기존 레퍼런스 제목을 붙인다.

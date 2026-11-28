@@ -24,6 +24,7 @@ import json
 import math
 import os
 import plistlib
+import random
 import re
 import shutil
 import subprocess
@@ -37,6 +38,8 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import purfile  # noqa: E402
+
+ENGINE_VERSION = "1.2.0"
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POINTER = os.environ.get("REFSORT_POINTER") or os.path.expanduser("~/.config/refsort/home")
@@ -516,6 +519,13 @@ class Lib:
     def save_cfg(self):
         save_json(self.cfg_path, self.cfg)
 
+    def reload(self):
+        """Re-read the shared state: another run (Claude, the Gemini agent, a manual command) may have saved since."""
+        self.cfg = load_json(self.cfg_path)
+        self.catalog = load_json(os.path.join(self.meta, "catalog.json"), {"version": 1, "items": {}})
+        self.pending = load_json(os.path.join(self.meta, "pending.json"), {"items": {}})
+        self.seen = load_json(os.path.join(self.meta, "seen.json"), {})
+
     @contextlib.contextmanager
     def locked(self):
         fd = os.open(os.path.join(self.meta, ".lock"), os.O_CREAT | os.O_RDWR)
@@ -528,6 +538,7 @@ class Lib:
                     time.sleep(0.5)
             else:
                 die("다른 정리 작업이 실행 중이에요. 잠시 후 다시 시도하세요.")
+            self.reload()  # not what this process read when it started: that may be minutes old
             yield
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -817,6 +828,7 @@ def cmd_ingest(lib, args):
         print(json.dumps({"new": [i["id"] for i in new], "pending": pend, "duplicates": [p for _, p in dups],
                           "unsupported": unsupported, "unreadable": unreadable, "missing_sources": missing,
                           "notes": dc_notes + lib_notes, "backup": backup_notes,
+                          "auto_sorter": "gemini" if gemini_auto_on(lib) else None,
                           "moved": [i["id"] for i in moved]}, ensure_ascii=False, indent=1))
         return
     counts = {}
@@ -825,6 +837,8 @@ def cmd_ingest(lib, args):
     names = {"discord": "Discord", "library": "라이브러리 폴더", "drive": "구글 드라이브"}
     extra = ", ".join(f"{names.get(s, s)} {n}개" for s, n in counts.items() if s not in ("mac", "chat"))
     print(f"새 항목 {len(new)}개{f' ({extra})' if extra else ''} · 분류 대기 {len(pend)}개 · 중복 {len(dups)}개")
+    if gemini_auto_on(lib):
+        print("자동 정리 담당: Gemini (매시간) — 예약된 Claude 실행은 분류하지 않아도 돼요")
     for it in moved:
         print(f"  · Finder에서 옮긴 파일 반영: {it.get('title')} → {(lib.cat(it['category']) or {}).get('label')}")
     for n in dc_notes + lib_notes:
@@ -1167,7 +1181,8 @@ def cmd_apply(lib, args):
             entry = {k: v for k, v in item.items() if k not in ("staged", "found", "adopt_category")}
             entry.update(file=lib.rel(dest), category=cid, subcategory=sub, title=title, tags=tags[:TAG_LIMITS[1]],
                          mood=mood[:3], note=nfc(lab.get("note", "")).strip(),
-                         project=nfc(lab.get("project", "")).strip(), added=now_iso())
+                         project=nfc(lab.get("project", "")).strip(), added=now_iso(),
+                         labeled_by=str(lab.get("by") or "claude"))
             lib.catalog["items"][iid] = entry
             del lib.pending["items"][iid]
             done.append(entry)
@@ -1187,6 +1202,7 @@ def cmd_apply(lib, args):
                     move_aside(sp, roots[e["source"]], "_정리됨")
             except OSError as ex:  # e.g. Google Drive busy: the next ingest finds it as a duplicate and files it
                 problems.append(f"원본을 정리 폴더로 옮기지 못했어요(다음 정리 때 다시 시도): {sp} ({ex.strerror or ex})")
+        written = build_all(lib, quiet=True) if done and not args.no_build else None  # from this very state
     discord_mark_filed(lib, done)
     for p in problems:
         print("  ! " + p)
@@ -1197,8 +1213,9 @@ def cmd_apply(lib, args):
     for c in lib.cats():
         if c["id"] in by_cat:
             print(f"  {c['label']}: " + ", ".join(e["title"] for e in by_cat[c["id"]]))
-    if done and not args.no_build:
-        build_all(lib)
+    if written:
+        print_written(lib, written)
+    return len(done)
 
 
 # ----------------------------------------------------------------------------- board layout
@@ -1570,14 +1587,20 @@ def build_all(lib, quiet=False, only=None):
         path = os.path.join(bdir, opts["recent"] + ".pur")
         written.append((path, build_board(lib, its, path, heading=f"최근 {days}일 · {len(its)}개 · 날짜순",
                                           timeline=opts.get("recent_style", "timeline") == "timeline")))
-    lib.cfg.setdefault("state", {})["last_build"] = now_iso()
-    lib.save_cfg()
+    cur = load_json(lib.cfg_path) or lib.cfg  # merge: another run may have saved settings meanwhile
+    cur.setdefault("state", {})["last_build"] = now_iso()
+    save_json(lib.cfg_path, cur)
+    lib.cfg = cur
     if not quiet:
-        print("보드 업데이트:")
-        for p, n in written:
-            print(f"  {os.path.basename(p)} — {n}개")
-        print(f"  폴더: {bdir}")
+        print_written(lib, written)
     return written
+
+
+def print_written(lib, written):
+    print("보드 업데이트:")
+    for p, n in written:
+        print(f"  {os.path.basename(p)} — {n}개")
+    print(f"  폴더: {lib.boards_dir()}")
 
 
 def cmd_build(lib, args):
@@ -1602,11 +1625,13 @@ def cmd_board(lib, args):
     print(f"모음 보드 생성: {path} ({n}개{', 이미지 포함 — 다른 사람에게 보내도 열려요' if args.embed else ''})")
 
 
-def filter_items(lib, items, query=None, category=None, tag=None):
+def filter_items(lib, items, query=None, category=None, tag=None, by=None):
     out = []
     terms = [t.lower() for t in (query or "").split() if t]
     for it in items:
         if category and it["category"] != category:
+            continue
+        if by and not str(it.get("labeled_by") or "claude").startswith(by):
             continue
         if tag and tag not in it.get("tags", []) + it.get("mood", []) + it.get("tone_tags", []):
             continue
@@ -1623,7 +1648,7 @@ def filter_items(lib, items, query=None, category=None, tag=None):
 
 
 def cmd_find(lib, args):
-    items = filter_items(lib, list(lib.catalog["items"].values()), args.query, args.category, args.tag)
+    items = filter_items(lib, list(lib.catalog["items"].values()), args.query, args.category, args.tag, args.by)
     if args.json:
         print(json.dumps(items, ensure_ascii=False, indent=1))
         return
@@ -2350,10 +2375,8 @@ def cmd_check(lib, args):
             warn.append(f"최근 자동 분류 오류: {ai['last_error']}")
         if (ai.get("quota_until") or "") > now_iso():
             warn.append(f"오늘 Gemini 무료 한도를 다 썼어요 → {ai['quota_until'][5:16].replace('T', ' ')} 이후 자동으로 이어서 정리")
-        if os.path.exists(agent_plist()):
-            ok.append(f"매시간 자동 실행 등록됨({ai.get('schedule_minutes', 60)}분마다)")
-        else:
-            warn.append("매시간 자동 실행이 꺼져 있어요 → `schedule install`")
+        if gemini_auto_on(lib):
+            ok.append(f"자동 정리 담당: Gemini ({ai.get('schedule_minutes', 60)}분마다, Claude 앱 없이도 돎)")
     if os.path.exists(lib.guide_path()):
         ok.append(f"분류지침: {lib.guide_path()}")
     else:
@@ -2630,14 +2653,15 @@ def ai_label_item(lib, key, model, system, it):
         tags.append("확인필요")
     return {"id": it["id"], "category": lab.get("category"), "subcategory": nfc(str(lab.get("subcategory") or "")).strip(),
             "title": nfc(str(lab.get("title") or "")).strip()[:40], "tags": tags,
-            "mood": normalize_list(lab.get("mood"))[:3], "note": nfc(str(lab.get("note") or "")).strip()[:200], "project": ""}
+            "mood": normalize_list(lab.get("mood"))[:3], "note": nfc(str(lab.get("note") or "")).strip()[:200], "project": "",
+            "by": f"gemini:{model}"}
 
 
 def ai_fallback_label(it, why):
     """When Gemini will not label an item (blocked, unreadable answer): file it under 기타 to look at later."""
     return {"id": it["id"], "category": "etc" if it["kind"] == "image" else "idea", "subcategory": "",
             "title": os.path.splitext(it.get("original_name", ""))[0][:30] or "레퍼런스", "tags": ["확인필요"],
-            "mood": [], "note": f"AI가 분류하지 못함({why})"[:200], "project": ""}
+            "mood": [], "note": f"AI가 분류하지 못함({why})"[:200], "project": "", "by": "gemini"}
 
 
 def ai_save(lib, **fields):
@@ -2728,9 +2752,7 @@ def run_autolabel(lib, limit=40):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(labels, f, ensure_ascii=False)
         try:
-            before = len(lib.catalog["items"])
-            cmd_apply(lib, argparse.Namespace(labels=path, no_build=False))
-            filed = len(lib.catalog["items"]) - before
+            filed = cmd_apply(lib, argparse.Namespace(labels=path, no_build=False)) or 0
         finally:
             os.remove(path)
     done = dict(model=model, last_run=now_iso(), last_error=(f"{now_iso()} {notes[-1]}" if stop and not daily else None))
@@ -2864,6 +2886,8 @@ def cmd_ai(lib, args):
         except AIError as e:
             die(str(e))
         print(f"✓ Gemini 응답 정상 · 모델 {model}" + (" (빈 응답)" if not res.get("candidates") else ""))
+    elif args.action == "compare":
+        ai_compare(lib, args.limit)
     elif args.action == "off":
         with lib.locked():
             lib.cfg.pop("ai", None)
@@ -2882,6 +2906,81 @@ def cmd_ai(lib, args):
 
 def agent_plist():
     return os.path.join(LAUNCH_AGENTS, AGENT_LABEL + ".plist")
+
+
+def agent_home():
+    """The library the hourly Gemini agent works on (None: no agent)."""
+    try:
+        with open(agent_plist(), "rb") as f:
+            argv = plistlib.load(f).get("ProgramArguments") or []
+        return os.path.realpath(argv[argv.index("--home") + 1])
+    except (OSError, ValueError, IndexError, plistlib.InvalidFileException):
+        return None
+
+
+def gemini_auto_on(lib):
+    """True when Gemini does this library's hourly sorting (then the unattended Claude run need not)."""
+    return (lib.cfg.get("ai") or {}).get("provider") == "gemini" and agent_home() == os.path.realpath(lib.home)
+
+
+def engine_version(path):
+    try:
+        m = re.search(r'^ENGINE_VERSION = "([\d.]+)"', open(path, encoding="utf-8").read(), re.M)
+        return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
+    except OSError:
+        return (0,)
+
+
+def sync_app_copy(lib):
+    """Claude runs the plugin's (or skill folder's) engine, the hourly Gemini agent runs APP_DIR's copy:
+    when this one is newer, refresh the agent's copy so both work the same way on the shared library."""
+    here = os.path.abspath(__file__)
+    app_engine = os.path.join(APP_DIR, "scripts", "refsort.py")
+    if (os.path.realpath(SKILL_DIR) == os.path.realpath(APP_DIR) or not os.path.exists(app_engine)
+            or agent_home() != os.path.realpath(lib.home)):
+        return
+    mine, theirs = engine_version(here), engine_version(app_engine)
+    if mine > theirs or (mine == theirs and file_md5(here) != file_md5(app_engine)):
+        with contextlib.suppress(OSError):
+            install_app(SKILL_DIR)
+
+
+def ai_compare(lib, limit=8):
+    """Ask Gemini to label references Claude already labelled (nothing is changed) and show both side by side."""
+    key = gemini_key() or die("Gemini API 키가 없어요 → `ai setup`")
+    ai = lib.cfg.get("ai") or {}
+    pool = [it for it in lib.catalog["items"].values() if it["kind"] == "image" and it.get("preview")
+            and os.path.exists(lib.p(it["preview"])) and not str(it.get("labeled_by") or "").startswith("gemini")]
+    if not pool:
+        die("비교할 레퍼런스가 없어요(Claude가 분류한 이미지가 필요해요).")
+    sample = random.Random(len(pool)).sample(pool, min(limit, len(pool)))
+    try:
+        model = ai.get("model") or pick_gemini_model(key)
+    except AIError as e:
+        die(str(e))
+    system, delay = ai_system_prompt(lib), float(ai.get("delay", 6))
+    print(f"Claude 분류 {len(sample)}개를 Gemini({model})에게 다시 맡겨 봐요. 라이브러리는 바뀌지 않아요.\n")
+    same_cat = same_sub = n = 0
+    for i, it in enumerate(sample):
+        if i:
+            time.sleep(delay)
+        try:
+            lab = ai_label_item(lib, key, model, system, it)
+        except AIError as e:
+            print(f"  ! {e}")
+            if e.kind in ("key", "daily", "quota"):
+                break
+            continue
+        n += 1
+        cat_ok, sub_ok = lab["category"] == it["category"], _norm_sub(lab["subcategory"]) == _norm_sub(it.get("subcategory", ""))
+        same_cat += cat_ok
+        same_sub += cat_ok and sub_ok
+        label = lambda cid: (lib.cat(cid) or {}).get("label", cid)
+        print(f"{'✓' if cat_ok else '✗'} {it.get('title')}\n"
+              f"    Claude: {label(it['category'])} / {it.get('subcategory') or '-'} · #{' #'.join(it.get('tags', []))}\n"
+              f"    Gemini: {label(lab['category'])} / {lab['subcategory'] or '-'} · {lab['title']} · #{' #'.join(lab['tags'])}")
+    if n:
+        print(f"\n분류 일치 {same_cat}/{n} · 세부분류까지 일치 {same_sub}/{n}")
 
 
 def install_agent(lib, minutes=60, engine=None):
@@ -2909,18 +3008,21 @@ def cmd_schedule(lib, args):
     uid = os.getuid()
     if args.action == "install":
         minutes = max(10, int(args.every or (lib.cfg.get("ai") or {}).get("schedule_minutes") or 60))
-        engine = os.path.join(APP_DIR, "scripts", "refsort.py")
+        if not gemini_key():
+            die("Gemini API 키가 없어요. 먼저 맥의 '터미널' 앱에서 `ai setup` 으로 키를 넣어 주세요.")
+        engine = install_app(SKILL_DIR)  # launchd needs a path that a plugin update will not move
         try:
-            install_agent(lib, minutes, engine if os.path.exists(engine) else None)
+            install_agent(lib, minutes, engine)
         except AIError as e:
             die(str(e))
-        print(f"자동 실행 등록: {minutes}분마다 + 로그인할 때 (`{AGENT_LABEL}`)\n로그: {os.path.join(lib.meta, 'auto.log')}")
+        print(f"자동 정리 담당: Gemini — {minutes}분마다 + 로그인할 때 (`{AGENT_LABEL}`)\n로그: {os.path.join(lib.meta, 'auto.log')}\n"
+              "Claude 매시간 예약 작업을 쓰고 있었다면 꺼 주세요(둘 다 켜 두면 같은 사진을 두 번 분류하려 해요).")
     elif args.action == "remove":
         if not os.environ.get("REFSORT_NO_LAUNCHCTL"):
             subprocess.run(["/bin/launchctl", "bootout", f"gui/{uid}/{AGENT_LABEL}"], capture_output=True)
         with contextlib.suppress(FileNotFoundError):
             os.remove(agent_plist())
-        print("자동 실행을 껐어요.")
+        print("Gemini 자동 정리를 껐어요. 자동 정리를 Claude에게 맡기려면 Claude 매시간 예약 작업을 켜 주세요.")
     else:
         loaded = (not os.environ.get("REFSORT_NO_LAUNCHCTL")
                   and subprocess.run(["/bin/launchctl", "print", f"gui/{uid}/{AGENT_LABEL}"],
@@ -3065,6 +3167,7 @@ def main():
     s = sub.add_parser("subrename"); s.add_argument("category"); s.add_argument("old"); s.add_argument("new")
     s = sub.add_parser("find"); s.add_argument("query", nargs="?", default=""); s.add_argument("--category")
     s.add_argument("--tag"); s.add_argument("--json", action="store_true"); s.add_argument("--limit", type=int, default=50)
+    s.add_argument("--by", help="분류한 쪽: claude 또는 gemini")
     s = sub.add_parser("relabel"); s.add_argument("id")
     for f in ("category", "subcategory", "title", "note", "project", "tags", "mood", "date"):
         s.add_argument("--" + f)
@@ -3090,8 +3193,9 @@ def main():
     s = sub.add_parser("auto", help="가져오기 + Gemini 분류 (매시간 자동 실행이 부르는 명령)")
     s.add_argument("--limit", type=int, default=40); s.add_argument("--log", action="store_true")
     s.add_argument("--notify", action="store_true")
-    s = sub.add_parser("ai"); s.add_argument("action", nargs="?", default="status", choices=["status", "setup", "test", "off"])
-    s.add_argument("--no-open", action="store_true")
+    s = sub.add_parser("ai"); s.add_argument("action", nargs="?", default="status",
+                                             choices=["status", "setup", "test", "compare", "off"])
+    s.add_argument("--no-open", action="store_true"); s.add_argument("--limit", type=int, default=8)
     s = sub.add_parser("schedule"); s.add_argument("action", nargs="?", default="status", choices=["status", "install", "remove"])
     s.add_argument("--every", type=int, help="몇 분마다 (기본 60)")
     s = sub.add_parser("setup", help="Claude 없이 쓰는 설치 도우미")
@@ -3104,6 +3208,7 @@ def main():
     if args.cmd == "setup":
         return cmd_setup(args)
     lib = Lib(resolve_home(args.home))
+    sync_app_copy(lib)
     {"where": cmd_where, "ingest": cmd_ingest, "pending": cmd_pending, "add": cmd_add, "apply": cmd_apply,
      "build": cmd_build, "board": cmd_board, "find": cmd_find, "relabel": cmd_relabel, "remove": cmd_remove,
      "status": cmd_status, "taxonomy": cmd_taxonomy, "sources": cmd_sources, "render": cmd_render,

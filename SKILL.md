@@ -1,6 +1,6 @@
 ---
 name: ref-sorter
-description: 디자인·아이디어 레퍼런스를 특징별로 분류해 PureRef 보드(.pur)로 정리하는 시스템. 사용자가 "레퍼런스 정리해줘", "이거 레퍼런스에 추가해줘", "PureRef 보드 업데이트", "무드보드/모음 보드 만들어줘", "레퍼런스 찾아줘", "레퍼런스 시스템 점검해줘", "레퍼런스(보드) 백업해줘", "레퍼런스 시스템 설정해줘/설치했어"라고 하거나, 채팅에 이미지·이미지 링크·아이디어 메모를 올리며 레퍼런스로 넣어 달라고 할 때, 맥 인박스·구글 드라이브 폴더·Discord 채널의 새 레퍼런스를 정리하라고 할 때, 예약 작업이 레퍼런스 정리를 요청할 때 사용한다. Use for sorting design/idea references into PureRef boards.
+description: 디자인·아이디어 레퍼런스를 특징별로 분류해 PureRef 보드(.pur)로 정리하는 시스템. 사용자가 "레퍼런스 정리해줘", "이거 레퍼런스에 추가해줘", "PureRef 보드 업데이트", "무드보드/모음 보드 만들어줘", "레퍼런스 찾아줘", "레퍼런스 시스템 점검해줘", "레퍼런스(보드) 백업해줘", "레퍼런스 시스템 설정해줘/설치했어", "자동 정리를 Gemini(Claude)로 바꿔줘", "Gemini가 정리한 거 봐줘"라고 하거나, 채팅에 이미지·이미지 링크·아이디어 메모를 올리며 레퍼런스로 넣어 달라고 할 때, 맥 인박스·구글 드라이브 폴더·Discord 채널의 새 레퍼런스를 정리하라고 할 때, 예약 작업이 레퍼런스 정리를 요청할 때 사용한다. Use for sorting design/idea references into PureRef boards.
 ---
 
 # 레퍼런스 정리 시스템 (PureRef 보드용 · 비공식)
@@ -32,11 +32,15 @@ $RS where                                           # Bash 호출마다 RS 줄�
    `python3 --version`(없거나 설치 창이 뜨면 `xcode-select --install` 로 Command Line Tools 설치 안내).
 2. **라이브러리 만들기** — 위치를 묻는다(기본 `~/Pictures/레퍼런스`). `$RS init` 또는 `$RS --home "<경로>" init` → `$RS check`.
    인박스·보드 폴더, `분류지침.md`(사용자가 고칠 수 있는 분류 기준), `사용법.md` 가 생긴다.
-3. **매시간 자동 정리** — 원하는지 묻는다. 예약 작업 도구(`create_scheduled_task`, Claude 데스크톱 앱)가 있으면
-   이 스킬 폴더의 `templates/hourly-task.md` 를 Read로 읽어 그 본문(맨 위 안내 주석 아래)을 prompt로,
-   이름 `ref-inbox-hourly`, 제목 `[매시간] 레퍼런스 인박스 정리`, cron `0 * * * *` 로 만든다.
-   도구가 없으면(터미널 CLI 등) Claude 데스크톱 앱에서 "레퍼런스 매시간 정리 예약해줘"라고 하도록 안내한다.
-   예약 작업은 Claude 앱이 켜져 있고 맥이 깨어 있을 때만 돈다. 실행할 때마다 사용자의 사용량을 쓴다.
+3. **매시간 자동 정리 담당 고르기** — 하나만 고른다(둘 다 켜면 같은 사진을 두 번 분류하려 한다). 차이를 짧게 설명하고 묻는다.
+   - **Claude**: 앱의 예약 작업. 앱이 켜져 있고 맥이 깨어 있을 때만 돌고, 실행마다 Claude 사용량을 쓴다. 분류가 가장 꼼꼼하다.
+     예약 작업 도구(`create_scheduled_task`)로 이 스킬 폴더의 `templates/hourly-task.md` 본문(맨 위 주석 아래)을 prompt로,
+     이름 `ref-inbox-hourly`, 제목 `[매시간] 레퍼런스 인박스 정리`, cron `0 * * * *`. 도구가 없으면 데스크톱 앱에서 하도록 안내한다.
+   - **Gemini**: 맥이 알아서(launchd) 돌아 앱이 꺼져 있어도 되고 Claude 사용량을 쓰지 않는다. Gemini API 키가 필요하다(무료 한도 있음).
+     키는 채팅으로 받지 않는다 → 사용자가 맥의 '터미널' 앱에서 `python3 "<SKILL_DIR>/scripts/refsort.py" ai setup` 을 실행해
+     키를 붙여 넣게 한다(브라우저가 열려 키 만드는 곳으로 안내함). 끝났다고 하면 `$RS ai test` → `$RS schedule install`.
+   - **없음**: 사용자가 "정리해줘"라고 할 때만 정리한다.
+   어느 쪽이든 Claude와의 대화(찾기·모음 보드·분류 고치기·점검)는 그대로 쓴다.
 4. **선택** — 하나씩 원하는지 묻는다: Discord 채널(아래 "Discord 채널"), 구글 드라이브 받는 폴더·백업(아래 두 절).
 5. **마무리** — 인박스 경로, 보드 경로(`보드/00_전체.pur`), "이미지를 인박스에 넣고 '레퍼런스 정리해줘'"를 알려 준다.
 
@@ -109,11 +113,19 @@ $RS where                                           # Bash 호출마다 RS 줄�
 - `ingest` 출력의 `백업 완료: …` 줄은 보고에 한 줄로 넣고, `! 백업 실패` 는 경고로 보고한다(다음 정리 때 다시 시도).
 - 백업은 보드만이다. 원본 파일(`라이브러리/`)과 분류 정보(`.refsort/catalog.json`)는 맥에만 있다.
 
-## Claude 없이 쓰는 사람 (Gemini 모드)
+## 자동 정리 담당 (Claude / Gemini)
 
-Claude가 분류할 때는 필요 없다. Claude가 없는 사람에게 권할 때는 README 의 "B. Claude 없이 쓰기"(설치 한 줄)를 안내한다.
-그 방식에서는 `auto`(가져오기 + Gemini 분류)가 launchd 로 매시간 돈다. 상태는 `$RS ai`, `$RS schedule`, `$RS check`.
-한 라이브러리에 Claude 예약 작업과 Gemini 자동 실행을 함께 켜지 않는다(둘 중 하나만).
+- `$RS ingest` 출력에 `자동 정리 담당: Gemini` 줄이 있으면 Gemini(launchd `com.ref-sorter.auto`)가 매시간 정리 중이다.
+  그때 예약된(무인) Claude 실행은 분류하지 않고 끝낸다. 사용자가 대화에서 "정리해줘"라고 하면 Claude가 바로 분류해도 된다
+  (같은 폴더를 함께 써도 안전하다: 먼저 끝난 쪽 결과가 들어가고 다른 쪽은 그 항목을 건너뛴다).
+- Gemini로 바꾸기: (키가 없으면) 사용자가 터미널 앱에서 `ai setup` → `$RS schedule install` → Claude 매시간 예약 작업 끄기
+  (`update_scheduled_task` enabled=false, 안 되면 앱의 예약 작업 목록에서 끄도록 안내).
+- Claude로 바꾸기: `$RS schedule remove` → Claude 매시간 예약 작업 켜기(없으면 처음 설정 3번처럼 만든다).
+- Gemini가 정리한 것 점검("Gemini가 정리한 거 봐줘"): `$RS find --by gemini --json` 을 읽고 어색한 것을 `relabel`.
+- 분류 품질 비교: `$RS ai compare --limit 8` — Claude가 분류한 이미지 몇 개를 Gemini에게 다시 맡겨 나란히 보여 준다
+  (라이브러리는 바뀌지 않고, 무료 한도를 그만큼 쓴다).
+- 상태: `$RS ai`, `$RS schedule`, `$RS check`. Gemini 쪽 기록은 `<라이브러리>/.refsort/auto.log`.
+- Claude 없이 쓰는 사람에게는 README 의 "B. Claude 없이 쓰기"(설치 한 줄)를 안내한다.
 
 ## 수정 · 검색 · 모음 · 점검
 

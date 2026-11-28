@@ -32,6 +32,12 @@ pending.json, seen.json, discord_state.json, display_info.json, previews/, stagi
 보드: 분류 카드(skyline 배치) 안에 세부분류 줄, 줄은 justified rows. 정렬: 기본 날짜순(왼→오 = 오래된→최신), 분류별 `order:"color"` 가능(컬러·텍스처).
 캡션(이미지의 자식 노트): `올린 날짜  제목` + 단색 위주/컬러 분류면 `■ #HEX`. `00_최근 추가`는 날짜별 타임라인(왼쪽 오래된 날).
 
+### 여러 실행이 한 라이브러리를 함께 쓸 때
+- `Lib.locked()` 는 잠금을 얻은 뒤 config·catalog·pending·seen 을 디스크에서 다시 읽는다(`reload`). 프로세스가 시작할 때 읽은 값은
+  몇 분 묵었을 수 있어서(Gemini 는 분류에 몇 분 걸림), 그대로 저장하면 다른 실행의 결과를 덮어쓴다. 잠금 안에서만 상태를 바꾼다.
+- `apply` 는 보드도 잠금 안에서 만든다. 다른 실행이 먼저 정리한 항목은 `대기 목록에 없는 id` 로 건너뛴다.
+- `build_all` 의 `state.last_build` 저장은 디스크 값에 합쳐서 쓴다(잠금 밖에서도 불릴 수 있음).
+
 ### 중복
 - 같은 파일(md5 앞 12자리 = id)이나 64×64 픽셀 서명이 같은 이미지(크기 같고 최대 차이 ≤ 12)는 넣지 않는다.
 - Discord 메시지는 📥 받음 · ✅ 정리됨 · 🔁 중복이라 건너뜀(config `discord.react`/`react_done`/`react_dup`). 경고에 기존 레퍼런스 제목을 붙인다.
@@ -64,6 +70,12 @@ pending.json, seen.json, discord_state.json, display_info.json, previews/, stagi
   → 다시 시도하지 않고 멈춘 뒤 `ai.quota_until`(태평양 시간 자정+5분을 현지 시각으로)까지 API 를 부르지 않음 ·
   응답 거부(SAFETY)·읽을 수 없는 답 → `ai_fallback_label`(기타·확인필요) · 키 오류 → 멈추고 `ai.last_error` 기록(다음 실행에서 다시).
   라벨은 임시 JSON 으로 `cmd_apply` 에 넘겨 Claude 경로와 똑같이 반영한다.
+- 자동 정리 담당: `gemini_auto_on` = ai.provider 가 gemini 이고 launchd plist 의 `--home` 이 이 라이브러리. 그러면 `ingest` 가
+  `자동 정리 담당: Gemini` 줄을 찍고(JSON 은 `auto_sorter`), 예약 작업 템플릿은 그 줄을 보면 분류하지 않고 끝난다.
+- launchd 는 `APP_DIR` 사본을 돌린다(플러그인 폴더는 업데이트 때 바뀜). `schedule install` 이 사본을 만들고, 그 뒤로는
+  `sync_app_copy` 가 매 명령마다 `ENGINE_VERSION`(같으면 내용)을 비교해 Claude 쪽 엔진이 더 새로우면 사본을 갱신한다.
+- 분류한 쪽: catalog 의 `labeled_by` (`claude` / `gemini:<모델>`) — `find --by gemini`. `ai compare` 는 Claude 가 분류한 이미지를
+  Gemini 에게 다시 맡겨 나란히 보여 줄 뿐 아무것도 바꾸지 않는다.
 - 상태: config `ai` {provider, model, schedule_minutes, delay, last_run, last_error, quota_until, alerted} — `ai_save` 가 잠금 안에서 디스크 값을 다시 읽어 합친다.
 - 멈춰도 그때까지 받은 라벨은 `cmd_apply` 로 반영돼 보드에 바로 그려진다(나머지는 대기로 남아 다음 실행에서 이어감).
 - 알림(`--notify`): 정리된 게 있을 때마다 한 번, 문제(키·하루 한도)는 `alert_once` 로 종류별 하루 한 번.

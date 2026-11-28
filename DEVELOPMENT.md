@@ -85,7 +85,17 @@ pending.json, seen.json, discord_state.json, display_info.json, previews/, stagi
   라벨은 임시 JSON 으로 `cmd_apply` 에 넘겨 Claude 경로와 똑같이 반영한다.
 - 자동 정리 담당: `gemini_auto_on` = ai.provider 가 gemini 이고 launchd plist 의 `--home` 이 이 라이브러리. 그러면 `ingest` 가
   `자동 정리 담당: Gemini` 줄을 찍고(JSON 은 `auto_sorter`), 예약 작업 템플릿은 그 줄을 보면 분류하지 않고 끝난다.
-- Claude 이어 받기(1.4.0): `ai.claude_backup`(`ai claude on|off`). `claude_turn` = 그 값 + `gemini_auto_on` + `ai.quota_until` 이 미래.
+- 낮은 모델로 이어 가기(1.5.0, 기본): 하루 한도 429 가 나면 그 모델만 `ai.model_daily`(모델→다음 리셋 시각)에 쉬게 하고
+  `choose_model(exclude=)` 로 다음 후보(Flash → 오래된 Flash → Lite)로 바꿔 같은 항목을 다시 보낸다(항목당 최대 4번). 남은 후보가 모두
+  하루 한도면 `choose_model` 이 `daily` 를 올려 예전처럼 `quota_until` 까지 기다린다. 쉬던 모델의 리셋 시각이 지나면 다음 실행 첫머리에서
+  다시 고른다(`back_up`). `lower_models_on` = `ai.lower_models` 가 false 가 아니고 Claude 이어 받기가 꺼져 있을 때(`ai lower on|off`).
+  분류한 모델은 catalog `labeled_by` 에 남는다(`find --by lite` — `--by` 는 부분 일치). 남은 후보 중 바쁜 모델(`model_skip` 이
+  리셋 전에 끝남)이 있으면 `daily` 대신 `retry` 로 끝내 다음 실행에서 다시 고른다(그동안 한도를 쓴 모델엔 묻지 않음).
+  시험: `dev/mock_gemini.py` 의 `daily_models` 파일(`<모델> <N>` 줄 → 그 모델만 N번 답한 뒤 한도), `busy` 파일(503).
+- Claude 없이 설치(`setup`)는 라이브러리의 `사용법.md` 를 Gemini판(`GUIDE_TEXT_GEMINI`: 터미널 명령·하루 한도)으로 쓴다.
+  `write_gemini_guide` 는 이 도구가 쓴 안내(Claude판은 모든 버전에 `(Claude 앱이 켜져 있을 때)` 가 있음)만 바꾸고, 지금 Claude판과
+  다른 사본은 `.refsort/사용법-이전.md` 에 남긴다. 사용자가 쓴 파일은 건드리지 않는다. 빈 보드 안내 글도 Claude 없이 맞게 씀.
+- Claude 이어 받기(1.4.0, README 에는 안 적음 — 저장소 사용자는 낮은 모델로 이어 가기가 기본): `ai.claude_backup`(`ai claude on|off`). `claude_turn` = 그 값 + `gemini_auto_on` + `ai.quota_until` 이 미래.
   그동안 `ingest` 는 Gemini 줄 대신 `자동 정리 담당: Claude` 줄(JSON `auto_sorter: "claude"`)을 찍고, 템플릿은 그 줄이면 분류한다.
   한도 소진 메시지·알림은 `quota_note` 하나에서 만든다. 한도가 풀리는 순간 Claude 와 Gemini 가 같은 항목을 잡아도 `apply` 는
   잠금 안에서 대기 목록에 있는 것만 반영하므로 늦은 쪽은 "대기 목록에 없는 id" 로 건너뛴다(Gemini 한도만 조금 더 씀).
@@ -143,7 +153,6 @@ $RS --home "$H" ingest → 라벨 JSON 작성 → $RS --home "$H" apply labels.j
 - 기본값: 캡션 날짜+제목, 왼쪽→오른쪽 최신, 컬러·텍스처만 색 순, 단색 위주 이미지엔 색 코드, `copy`(문구·카피) 분류 포함.
 
 ## 후보
-- 하루 무료 한도는 모델마다 따로다. 한 모델 한도가 끝나면 다른 모델(Flash-Lite 등)로 이어서 정리하는 방안(미구현 — 품질 걱정으로 1.4.0 에서 Claude 이어 받기를 택함)
 - 세로로 긴 이미지 아래 캡션이 이미지 폭에 맞춰 두 줄로 나뉨 — 다듬을 후보
 - 백업은 보드만(이미지 최대 2560px). 원본·`catalog.json` 백업 옵션
 - 아이콘(`.claude-plugin/icon.png`) — 공식 플러그인 디렉터리에 낼 때 필요

@@ -39,7 +39,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import purfile  # noqa: E402
 
-ENGINE_VERSION = "1.4.0"
+ENGINE_VERSION = "1.5.0"
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POINTER = os.environ.get("REFSORT_POINTER") or os.path.expanduser("~/.config/refsort/home")
@@ -1585,7 +1585,7 @@ def build_board(lib, items, path, heading=None, embed=None, timeline=False):
         board.add_note(f"<b>{esc(heading)}</b>", hw / 2, -hh / 2 - 120, scale=4.0, name=heading,
                        background_color="#00000000", text_color="#f2f2f2", size_hint=(hw, hh))
     if not blocks:
-        msg = "아직 레퍼런스가 없어요.<br>인박스 폴더에 이미지를 넣고 Claude에게 “레퍼런스 정리해줘”라고 말해 보세요."
+        msg = "아직 레퍼런스가 없어요.<br>인박스 폴더에 이미지를 넣으면 다음 정리 때 여기에 들어와요."
         board.add_note(msg, 600, 200, scale=2.0, name="안내", size_hint=(1800, 300))
         board.save(path)
         return 0
@@ -1689,7 +1689,7 @@ def filter_items(lib, items, query=None, category=None, tag=None, by=None):
     for it in items:
         if category and it["category"] != category:
             continue
-        if by and not str(it.get("labeled_by") or "claude").startswith(by):
+        if by and by not in str(it.get("labeled_by") or "claude"):  # claude · gemini · lite · a model name
             continue
         if tag and tag not in it.get("tags", []) + it.get("mood", []) + it.get("tone_tags", []):
             continue
@@ -2356,7 +2356,8 @@ def cmd_check(lib, args):
     pend = list(lib.pending["items"].values())
     if pend:
         oldest = min(p.get("found", "") for p in pend)
-        warn.append(f"분류 대기 {len(pend)}개 (가장 오래된 것 {oldest[:16].replace('T', ' ')}) → '레퍼런스 정리해줘'")
+        todo = "다음 자동 정리 때 정리돼요(바로: `auto`)" if gemini_auto_on(lib) else "'레퍼런스 정리해줘'"
+        warn.append(f"분류 대기 {len(pend)}개 (가장 오래된 것 {oldest[:16].replace('T', ' ')}) → {todo}")
     else:
         ok.append("분류 대기 없음")
     no_sub = [i for i in items if not i.get("subcategory") and i["category"] != "etc"]
@@ -2436,9 +2437,13 @@ def cmd_check(lib, args):
                       "(Claude 앱이 켜져 있을 때 매시간)")
         elif (ai.get("quota_until") or "") > now_iso():
             warn.append(f"오늘 Gemini 무료 한도를 다 썼어요 → {ai['quota_until'][5:16].replace('T', ' ')} 이후 자동으로 이어서 정리")
+        elif lower_models_on(lib) and daily_resting(lib):
+            ok.append(f"오늘 한도를 다 쓴 모델 {len(daily_resting(lib))}개 → 지금은 {ai.get('model', '?')}(으)로 정리, "
+                      "한도가 풀리면 다시 좋은 모델로")
         if gemini_auto_on(lib):
             ok.append(f"자동 정리 담당: Gemini ({ai.get('schedule_minutes', 60)}분마다, Claude 앱 없이도 돎)"
-                      + (" · 한도가 끝나면 Claude가 이어서" if claude_backup_on(lib) else ""))
+                      + (" · 한도가 끝나면 Claude가 이어서" if claude_backup_on(lib)
+                         else " · 모델 한도가 끝나면 다음 모델로" if lower_models_on(lib) else ""))
     if os.path.exists(lib.guide_path()):
         ok.append(f"분류지침: {lib.guide_path()}")
     else:
@@ -2639,25 +2644,56 @@ def mark_model_bad(lib, model, e):
     ai_save(lib, model_skip=skip)
 
 
+def lower_models_on(lib):
+    """Each Gemini model has its own daily free quota: when one is used up, carry on with the next model down
+    (Flash → older Flash → Flash-Lite) instead of waiting for the reset. Off with `ai.lower_models: false`, and while
+    the Claude hand-off is on (then Claude, not a weaker model, takes the rest)."""
+    return (lib.cfg.get("ai") or {}).get("lower_models", True) is not False and not claude_backup_on(lib)
+
+
+def daily_resting(lib):
+    """Models whose daily free quota is used up today: {model: reset time} (only those not reset yet)."""
+    now = now_iso()
+    return {m: t for m, t in ((lib.cfg.get("ai") or {}).get("model_daily") or {}).items() if t > now}
+
+
+def rest_until_reset(lib, model):
+    ai_save(lib, model_daily=dict(daily_resting(lib), **{model: next_quota_reset()}))
+
+
 def choose_model(lib, key, exclude=()):
     """The best Flash model that answers right now (one tiny request each, best first). Models that failed lately
-    are skipped for a while: gone for this account (404, no free quota) 30 days, overloaded or silent 6 hours."""
-    now = now_iso()
+    are skipped for a while: gone for this account (404, no free quota) 30 days, overloaded or silent 6 hours,
+    daily free quota used up (only when `lower_models_on`) until the reset."""
+    now, lower = now_iso(), lower_models_on(lib)
     skip = {m: t for m, t in ((lib.cfg.get("ai") or {}).get("model_skip") or {}).items() if t > now}
+    daily = daily_resting(lib) if lower else {}
+    reset, back_soon = next_quota_reset(), False  # back_soon: a busy model may answer again before the reset
     for m in model_candidates(list_gemini_models(key)):
-        if m in skip or m in exclude:
+        if m in exclude or m in daily:
+            continue
+        if m in skip:
+            back_soon = back_soon or skip[m] < reset
             continue
         try:
             gemini_call(key, "POST", f"/models/{m}:generateContent",
                         {"contents": [{"role": "user", "parts": [{"text": "한 단어로 답해: 확인"}]}]}, timeout=25)
         except AIError as e:
+            if e.kind == "daily" and lower:
+                daily[m] = reset
+                continue
             if e.kind in ("key", "daily"):
                 raise
             skip[m] = skip_until(e)
+            back_soon = back_soon or skip[m] < reset
             continue
-        ai_save(lib, model=m, model_checked=now_iso(), model_skip=skip)
+        ai_save(lib, model=m, model_checked=now_iso(), model_skip=skip, model_daily=daily or None)
         return m
-    ai_save(lib, model_skip=skip)
+    ai_save(lib, model_skip=skip, model_daily=daily or None)
+    if daily and not back_soon:  # every model left has used up its daily quota: wait for the reset
+        raise AIError("오늘 Gemini 무료 한도를 모든 모델에서 다 썼어요", "daily")
+    if daily:  # the rest are only busy: try again next run instead of waiting for the reset
+        raise AIError(f"오늘 한도를 다 쓴 모델 {len(daily)}개 말고는 지금 응답하는 Gemini 모델이 없어요 — 다음 정리 때 다시 시도해요", "retry")
     raise AIError("지금 응답하는 Gemini 모델이 없어요(구글 쪽 사용량이 많아요) — 다음 정리 때 다시 시도해요", "retry")
 
 
@@ -2790,7 +2826,8 @@ def next_quota_reset():
 def quota_note(lib, until, left, done=0):
     """What happens to the waiting items once Gemini's daily free quota is used up."""
     at = until[5:16].replace("T", " ")
-    head = "오늘 Gemini 무료 한도를 다 썼어요. " + (f"{done}개까지 정리하고, 나머지 " if done else "대기 ")
+    head = (f"오늘 Gemini 무료 한도를 {'쓸 수 있는 모든 모델에서 ' if lower_models_on(lib) else ''}다 썼어요. "
+            + (f"{done}개까지 정리하고, 나머지 " if done else "대기 "))
     if claude_backup_on(lib):
         return head + f"{left}개는 Claude가 이어서 정리해요(Claude 앱이 켜져 있으면 매시간). 앱이 꺼져 있으면 {at} 이후에 Gemini가 이어서 정리해요"
     return head + f"{left}개는 {at} 이후에 이어서 정리해요"
@@ -2813,11 +2850,13 @@ def run_autolabel(lib, limit=40):
     try:
         model = ai.get("model")
         day_ago = (dt.datetime.now() - dt.timedelta(days=1)).replace(microsecond=0).isoformat()
-        if not model or (ai.get("model_checked") or "") < day_ago:  # once a day: a better model may answer again
+        rested = ai.get("model_daily") or {}  # a model we stepped down from: its quota reset → go back up
+        back_up = lower_models_on(lib) and (model in daily_resting(lib) or any(t <= now_iso() for t in rested.values()))
+        if not model or back_up or (ai.get("model_checked") or "") < day_ago:  # once a day: a better model may answer again
             try:
                 model = choose_model(lib, key)
             except AIError as e:
-                if not model or e.kind in ("key", "daily"):
+                if not model or e.kind in ("key", "daily") or model in daily_resting(lib):  # don't knock on a used-up one
                     raise
     except AIError as e:
         if e.kind == "daily":
@@ -2831,12 +2870,21 @@ def run_autolabel(lib, limit=40):
     for n, it in enumerate(pend):
         if n:
             time.sleep(delay)  # free tier: about 10 requests a minute
-        switched = 0
-        for attempt in range(6):
+        switched = lowered = 0
+        for attempt in range(8):
             try:
                 labels.append(ai_label_item(lib, key, model, system, it))
                 break
             except AIError as e:
+                if e.kind == "daily" and lower_models_on(lib) and lowered < 4:  # this model's quota only: step down
+                    rest_until_reset(lib, model)
+                    try:
+                        new = choose_model(lib, key, exclude={model})
+                        notes.append(f"{model} 오늘 무료 한도가 끝나 {new}(으)로 이어서 정리해요")
+                        model, lowered = new, lowered + 1
+                        continue
+                    except AIError as e2:
+                        e, switched = e2, 2  # nothing else answers right now: don't mark this model busy and ask again
                 if e.kind in ("model", "retry") and switched < 2:  # gone, overloaded or silent: the next model
                     mark_model_bad(lib, model, e)
                     try:
@@ -3026,6 +3074,15 @@ def cmd_ai(lib, args):
         print(f"✓ Gemini 응답 정상 · 모델 {model}" + (" (빈 응답)" if not res.get("candidates") else ""))
     elif args.action == "compare":
         ai_compare(lib, args.limit)
+    elif args.action == "lower":
+        if not ai:
+            die("Gemini 자동 분류가 꺼져 있어요 → 먼저 `ai setup`")
+        if args.value in ("on", "off"):
+            ai_save(lib, lower_models=None if args.value == "on" else False)  # on is the default
+        print("모델 하나의 하루 한도가 끝나면 다음 모델(Flash-Lite 등)로 이어서 정리: "
+              + ("켜짐" if lower_models_on(lib) else "꺼짐 — 한도가 풀릴 때까지 기다려요"))
+        if claude_backup_on(lib):
+            print("  (Claude 이어 받기가 켜져 있어 그쪽이 먼저예요 → `ai claude off` 면 이 설정을 따라요)")
     elif args.action == "claude":
         if not ai:
             die("Gemini 자동 분류가 꺼져 있어요 → 먼저 `ai setup`")
@@ -3050,7 +3107,13 @@ def cmd_ai(lib, args):
             return
         print(f"Gemini 자동 분류: 모델 {ai.get('model', '?')} · 키 {'있음' if gemini_key() else '없음 → ai setup'}")
         print(f"마지막 실행: {(ai.get('last_run') or '-').replace('T', ' ')}")
-        print(f"한도가 끝나면 Claude가 이어서 정리: {'켜짐' if ai.get('claude_backup') else '꺼짐'} (`ai claude on|off`)")
+        print("모델 하나의 하루 한도가 끝나면: " + (
+            "Claude가 이어서 정리 (`ai claude off` 로 끄기)" if claude_backup_on(lib) else
+            "다음 모델(Flash-Lite 등)로 내려가 이어서 정리 (`ai lower off` 로 끄기)" if lower_models_on(lib) else
+            "한도가 풀릴 때까지 기다림 (`ai lower on` 이면 다음 모델로 이어서)"))
+        used = daily_resting(lib)
+        if used:
+            print("오늘 한도를 다 쓴 모델: " + ", ".join(f"{m}({t[5:16].replace('T', ' ')}에 풀림)" for m, t in sorted(used.items())))
         if (ai.get("quota_until") or "") > now_iso():
             print(f"하루 무료 한도 소진 → {ai['quota_until'][5:16].replace('T', ' ')}에 다시 정리"
                   + (" (그때까지 Claude가 이어서)" if claude_turn(lib) else ""))
@@ -3185,14 +3248,14 @@ def cmd_schedule(lib, args):
         print(f"자동 정리 담당: Gemini — {minutes}분마다 + 로그인할 때 (`{AGENT_LABEL}`)\n로그: {os.path.join(lib.meta, 'auto.log')}\n"
               + ("Gemini 한도가 끝나면 Claude가 이어서 정리해요(`ai claude on`): Claude 매시간 예약 작업은 켜 두세요."
                  if (lib.cfg.get("ai") or {}).get("claude_backup") else
-                 "Claude 매시간 예약 작업을 쓰고 있었다면 꺼 주세요(둘 다 켜 두면 같은 사진을 두 번 분류하려 해요).\n"
-                 "Gemini 한도가 끝났을 때만 Claude가 이어 받게 하려면 `ai claude on` 후 그 작업을 켜 두세요."))
+                 "모델 하나의 하루 무료 한도가 끝나면 다음 모델(Flash-Lite 등)로 이어서 정리해요(`ai lower off` 면 기다림).\n"
+                 "Claude 매시간 예약 작업을 쓰고 있었다면 꺼 주세요(둘 다 켜 두면 같은 사진을 두 번 분류하려 해요)."))
     elif args.action == "remove":
         if not os.environ.get("REFSORT_NO_LAUNCHCTL"):
             subprocess.run(["/bin/launchctl", "bootout", f"gui/{uid}/{AGENT_LABEL}"], capture_output=True)
         with contextlib.suppress(FileNotFoundError):
             os.remove(agent_plist())
-        print("Gemini 자동 정리를 껐어요. 자동 정리를 Claude에게 맡기려면 Claude 매시간 예약 작업을 켜 주세요.")
+        print("Gemini 자동 정리를 껐어요. (Claude를 쓴다면: 자동 정리를 Claude에게 맡기려면 Claude 매시간 예약 작업을 켜 주세요)")
     else:
         loaded = (not os.environ.get("REFSORT_NO_LAUNCHCTL")
                   and subprocess.run(["/bin/launchctl", "print", f"gui/{uid}/{AGENT_LABEL}"],
@@ -3245,6 +3308,7 @@ def cmd_setup(args):
         die("라이브러리를 만들지 못했어요:\n" + (r.stderr or r.stdout))
     print(f"[3/5] 레퍼런스 폴더 준비 ✓ {home}")
     lib = Lib(home)
+    write_gemini_guide(lib, engine)  # 사용법.md without Claude: terminal commands, the daily quota
     if not args.no_ai:
         try:
             ai_setup(lib, open_browser=not args.no_open, assume_yes=args.yes, header="[4/5] Gemini 연결")
@@ -3270,9 +3334,37 @@ def cmd_setup(args):
     inbox = lib.p(lib.cfg["inbox"])
     print(f"\n✓ 설치 끝!\n  · 여기에 이미지를 넣으세요: {inbox}\n  · 정리된 보드: {lib.boards_dir()}/00_전체.pur (PureRef로 열기)\n"
           f"  · 한 시간마다 알아서 정리하고 알림으로 알려 줘요. 바로 정리: python3 \"{engine}\" auto\n"
+          f"  · Gemini 무료 한도는 모델마다 따로라, 한 모델 한도가 끝나면 다음 모델(Flash-Lite 등)로 이어서 정리해요\n"
+          f"  · 쓰는 법: {os.path.join(lib.home, '사용법.md')}\n"
           f"  · 문제가 생기거나 지우고 싶을 때: https://github.com/21ier/ref-sorter 의 '문제가 생겼을 때'")
     if not args.no_open:
         subprocess.run(["/usr/bin/open", inbox], capture_output=True)
+
+
+def write_gemini_guide(lib, engine):
+    """사용법.md for people without Claude: replaces a guide this tool wrote (init writes the Claude one),
+    never one the user wrote; a changed copy is kept in .refsort/사용법-이전.md first."""
+    path = os.path.join(lib.home, "사용법.md")
+    text = GUIDE_TEXT_GEMINI.format(inbox=lib.cfg["inbox"], boards=lib.cfg["boards"], engine=engine)
+    try:
+        with open(path, encoding="utf-8") as f:
+            cur = f.read()
+    except OSError:
+        cur = None
+    if cur == text:
+        return
+    claude_head = GUIDE_TEXT.split("\n", 1)[0] + "\n"
+    ours = (cur is None or cur.startswith(GUIDE_TEXT_GEMINI.split("\n", 1)[0])
+            or (cur.startswith(claude_head) and "(Claude 앱이 켜져 있을 때)" in cur))  # every Claude version had it
+    if not ours:
+        return
+    if cur is not None and cur != GUIDE_TEXT.format(inbox=lib.cfg["inbox"], boards=lib.cfg["boards"]):
+        with open(os.path.join(lib.meta, "사용법-이전.md"), "w", encoding="utf-8") as f:
+            f.write(cur)  # an older or edited copy: keep it
+    tmp = path + ".part"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
 
 
 GUIDE_TEXT = """# 레퍼런스 라이브러리 사용법
@@ -3317,6 +3409,54 @@ GUIDE_TEXT = """# 레퍼런스 라이브러리 사용법
 - “레퍼런스 시스템 점검해줘” → 원본 누락, 분류 대기, Discord 연결, 백업 상태 등을 확인해요.
 """
 
+GUIDE_TEXT_GEMINI = """# 레퍼런스 라이브러리 사용법 (Claude 없이 · Gemini 자동 정리)
+
+구글 Gemini가 한 시간마다 알아서 정리해요. 아래 회색 글자 명령은 **⌘ + 스페이스 → `터미널`** 을 열고
+한 줄씩 붙여 넣은 뒤 Enter 하면 돼요.
+
+## 넣는 곳
+- `{inbox}/` 에 이미지(png·jpg·webp·heic·gif·pdf …), 영상(mp4·mov), 메모(.txt·.md), 링크(.webloc)를 넣으세요.
+  하위 폴더 이름(예: `{inbox}/브랜딩/`)은 분류 힌트로 쓰여요.
+- `라이브러리/<분류>/` 폴더에 직접 넣으면 **그 분류로** 들어가요(제목·태그는 Gemini가 채워요).
+- 구글 드라이브 폴더를 연결했다면 거기에 올려도 돼요(휴대폰 Google Drive 앱에서도). 원본은 그 폴더의 `_정리됨/` 으로 옮겨요.
+
+## 정리하기
+- 맥이 켜져 있으면 한 시간마다(그리고 로그인할 때) 알아서 정리하고 알림으로 알려 줘요. 잠자기 중이었다면 깨어난 뒤에 정리해요.
+- 바로 정리: `python3 "{engine}" auto`
+- 분류 기준은 `분류지침.md` 에 있어요. 고치면 다음 정리부터 반영돼요.
+- 분류가 마음에 안 들면 Finder에서 원본 파일을 `라이브러리/` 안의 다른 분류 폴더로 옮기세요. 다음 정리 때 보드도 바뀌어요.
+
+## 하루 무료 한도
+- Gemini 무료 한도는 **모델마다 따로**예요. 쓰던 모델의 한도가 끝나면 다음 모델(Flash-Lite 등)로 내려가 이어서 정리하고,
+  한도가 풀리면(한국 시간 오후 4~5시쯤) 다시 가장 좋은 모델로 돌아가요.
+- 쓸 수 있는 모델의 한도를 모두 쓴 날에만 "오늘 Gemini 무료 한도를 다 썼어요" 알림이 와요. 나머지는 한도가 풀린 뒤 이어서 정리해요.
+- 낮은 모델이 정리한 것은 제목·태그가 조금 단순할 수 있어요. 그것만 보기: `python3 "{engine}" find --by lite`
+- 낮은 모델로 내려가지 않고 기다리게 하기: `python3 "{engine}" ai lower off` (다시 켜기: `ai lower on`)
+- 지금 쓰는 모델과 오늘 한도를 다 쓴 모델: `python3 "{engine}" ai`
+
+## 찾기
+- 제목·태그·메모와 **이미지 속 글자**까지 찾아요: `python3 "{engine}" find 동그라미`
+- 색 코드로도 찾아요: `python3 "{engine}" find "#3B5BFD"`
+
+## 보드
+- `{boards}/00_전체.pur` 전체 · `00_최근 추가.pur` 최근 14일 · `<분류>.pur` 분류별. 더블클릭하면 PureRef로 열려요.
+- 분류 → 세부분류로 묶고, 그 안에서는 **왼쪽에서 오른쪽(그리고 위에서 아래)으로 갈수록 최신**이에요.
+  이미지 아래 작은 글씨는 `올린 날짜  제목` (예: `26.11.25  윤동주 '서시'`).
+- 한 가지 색이 대부분인 이미지는 캡션에 색 칩과 코드(`■ #3B5BFD`)가, 컬러·텍스처 분류는 주요 색 코드가 붙어요.
+- `00_최근 추가.pur` 는 날짜별 타임라인이에요 — 하루에 한 묶음, 왼쪽이 오래된 날·오른쪽이 최신.
+- 보드는 정리할 때마다 새로 만들어져요. 직접 다듬을 보드는 PureRef에서 **다른 이름으로 저장**하세요.
+  생성 보드에 그대로 저장했다면 덮어쓰지 않고 `{boards}/_백업/` 으로 옮겨 둬요.
+
+## 백업
+- 설치할 때 백업을 켰다면 3일마다 전체 보드를 **이미지까지 넣은 파일 하나**로 구글 드라이브 백업 폴더에 저장해요.
+  다른 컴퓨터의 PureRef에서도 그대로 열려요. 최근 5개만 남겨요.
+- 바로 백업: `python3 "{engine}" backup now` · 원본 파일과 분류 정보는 맥의 이 폴더에만 있어요.
+
+## 점검
+- 정리가 안 되면: `python3 "{engine}" check` — `!` 로 시작하는 줄이 원인이에요.
+- 업데이트·문제 해결·지우기: https://github.com/21ier/ref-sorter
+"""
+
 
 def main():
     ap = argparse.ArgumentParser(prog="refsort", description="디자인·아이디어 레퍼런스를 PureRef 보드로 정리")
@@ -3339,7 +3479,7 @@ def main():
     s = sub.add_parser("subrename"); s.add_argument("category"); s.add_argument("old"); s.add_argument("new")
     s = sub.add_parser("find"); s.add_argument("query", nargs="?", default=""); s.add_argument("--category")
     s.add_argument("--tag"); s.add_argument("--json", action="store_true"); s.add_argument("--limit", type=int, default=50)
-    s.add_argument("--by", help="분류한 쪽: claude 또는 gemini")
+    s.add_argument("--by", help="분류한 쪽: claude · gemini · lite(낮은 모델) · 모델 이름")
     s = sub.add_parser("relabel"); s.add_argument("id")
     for f in ("category", "subcategory", "title", "note", "project", "tags", "mood", "date"):
         s.add_argument("--" + f)
@@ -3366,8 +3506,8 @@ def main():
     s.add_argument("--limit", type=int, default=40); s.add_argument("--log", action="store_true")
     s.add_argument("--notify", action="store_true")
     s = sub.add_parser("ai"); s.add_argument("action", nargs="?", default="status",
-                                             choices=["status", "setup", "test", "compare", "claude", "off"])
-    s.add_argument("value", nargs="?", choices=["on", "off"], help="ai claude on|off: Gemini 한도가 끝나면 Claude가 이어서")
+                                             choices=["status", "setup", "test", "compare", "lower", "claude", "off"])
+    s.add_argument("value", nargs="?", choices=["on", "off"], help="ai lower on|off: 한도가 끝나면 다음 모델로 · ai claude on|off: Claude가 이어서")
     s.add_argument("--no-open", action="store_true"); s.add_argument("--limit", type=int, default=8)
     s = sub.add_parser("schedule"); s.add_argument("action", nargs="?", default="status", choices=["status", "install", "remove"])
     s.add_argument("--every", type=int, help="몇 분마다 (기본 60)")

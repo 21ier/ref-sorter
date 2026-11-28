@@ -39,8 +39,7 @@ $RS where                                           # Bash 호출마다 RS 줄�
    - **Gemini**: 맥이 알아서(launchd) 돌아 앱이 꺼져 있어도 되고 Claude 사용량을 쓰지 않는다. Gemini API 키가 필요하다(무료 한도 있음).
      키는 채팅으로 받지 않는다 → 사용자가 맥의 '터미널' 앱에서 `python3 "<SKILL_DIR>/scripts/refsort.py" ai setup` 을 실행해
      키를 붙여 넣게 한다(브라우저가 열려 키 만드는 곳으로 안내함). 끝났다고 하면 `$RS ai test` → `$RS schedule install`.
-   - **Gemini + Claude 이어 받기**: 평소엔 Gemini, Gemini 하루 무료 한도가 끝난 동안만 Claude 예약 작업이 분류한다.
-     Gemini 설정을 마친 뒤 `$RS ai claude on` → Claude 예약 작업도 위처럼 만들어 켜 둔다(평소 실행은 분류 없이 바로 끝남).
+     하루 무료 한도는 모델마다 따로라, 한 모델 한도가 끝나면 다음 모델(Flash-Lite 등)로 내려가 이어서 정리한다(기본).
    - **없음**: 사용자가 "정리해줘"라고 할 때만 정리한다.
    어느 쪽이든 Claude와의 대화(찾기·모음 보드·분류 고치기·점검)는 그대로 쓴다.
 4. **선택** — 하나씩 원하는지 묻는다: Discord 채널(아래 "Discord 채널"), 구글 드라이브 받는 폴더·백업(아래 두 절).
@@ -125,9 +124,9 @@ $RS where                                           # Bash 호출마다 RS 줄�
 - Gemini로 바꾸기: (키가 없으면) 사용자가 터미널 앱에서 `ai setup` → `$RS schedule install` → Claude 매시간 예약 작업 끄기
   (`update_scheduled_task` enabled=false, 안 되면 앱의 예약 작업 목록에서 끄도록 안내).
 - Claude로 바꾸기: `$RS schedule remove` → Claude 매시간 예약 작업 켜기(없으면 처음 설정 3번처럼 만든다).
-- Gemini 한도가 끝나면 Claude가 이어서("한도 다 쓰면 Claude로 넘겨줘"): `$RS ai claude on` + Claude 매시간 예약 작업 켜기.
-  한도가 끝난 동안(`ai.quota_until` 까지)만 `ingest` 가 `자동 정리 담당: Claude` 줄을 찍고, 예약 작업은 그때만 분류한다.
-  앱이 꺼져 있으면 한도가 풀린 뒤 Gemini가 이어서 한다. 끄기: `$RS ai claude off`(예약 작업도 끄면 Claude 사용량 0).
+- 하루 한도: 모델마다 따로다. 쓰던 모델의 한도가 끝나면 다음 모델(더 오래된 Flash → Flash-Lite)로 내려가 이어서 정리하고,
+  한도가 풀리면(한국 시간 오후 5시쯤) 다시 가장 좋은 모델로 돌아간다. 모든 모델 한도가 끝났을 때만 기다린다.
+  낮은 모델이 정리한 것은 제목·태그가 조금 단순할 수 있다 → "Gemini가 정리한 거 봐줘"로 점검. 끄기(기다리기): `$RS ai lower off`.
 - Gemini가 정리한 것 점검("Gemini가 정리한 거 봐줘"): `$RS find --by gemini --json` 을 읽고 어색한 것을 `relabel`.
 - 분류 품질 비교: `$RS ai compare --limit 8` — Claude가 분류한 이미지 몇 개를 Gemini에게 다시 맡겨 나란히 보여 준다
   (라이브러리는 바뀌지 않고, 무료 한도를 그만큼 쓴다).

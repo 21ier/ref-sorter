@@ -1,11 +1,13 @@
 """Fake Gemini API for tests: python3 dev/mock_gemini.py <root> <port>
 Use with REFSORT_GEMINI_API=http://127.0.0.1:<port>/v1beta REFSORT_GEMINI_KEY=TESTKEY.
 <root>/answers.json: [{"match": "<text in the request>", "label": {...}}] (first match wins, else 기타).
+<root>/daily_models: "<model> <N>" lines → that model alone answers "daily quota used up" after N answers.
 Touch <root>/fail429 → the next generateContent answers 429 once; <root>/block → answers with no content (SAFETY).
 Every request is checked against what refsort must send and logged to <root>/requests.log."""
 import base64, http.server, json, os, re, sys
 ROOT, PORT = sys.argv[1], int(sys.argv[2])
 MODELS = [{"name": "models/gemini-2.0-flash", "supportedGenerationMethods": ["generateContent", "countTokens"]},
+          {"name": "models/gemini-2.0-flash-lite", "supportedGenerationMethods": ["generateContent", "countTokens"]},
           {"name": "models/gemini-flash-latest", "supportedGenerationMethods": ["generateContent", "countTokens"]},
           {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]}]
 STATE = {"ok": 0}  # labelling answers given so far (for daily_after)
@@ -58,7 +60,12 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "message": "This model is currently experiencing high demand."}})
         body = json.loads(raw)
         daily = os.path.join(ROOT, "daily_after")  # contains N: after N answers every call is "daily quota used up"
-        if os.path.exists(daily) and STATE["ok"] >= int(open(daily).read().strip() or 0):
+        per_model = os.path.join(ROOT, "daily_models")  # "<model> <N>" lines: that model alone runs out after N answers
+        limits = dict(l.split() for l in open(per_model).read().splitlines() if l.strip()) if os.path.exists(per_model) else {}
+        if m.group(1) in limits and STATE.setdefault(m.group(1), 0) >= int(limits[m.group(1)]):
+            log(f"429 daily model={m.group(1)}")
+            daily = None
+        if daily is None or (os.path.exists(daily) and STATE["ok"] >= int(open(daily).read().strip() or 0)):
             log("429 daily")
             return self._send(429, {"error": {
                 "code": 429, "status": "RESOURCE_EXHAUSTED",
@@ -99,6 +106,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 label = dict(label, **a["label"])
                 break
         STATE["ok"] += 1
+        STATE[m.group(1)] = STATE.get(m.group(1), 0) + 1
         self._send(200, {"candidates": [{"content": {"role": "model", "parts": [{"text": json.dumps(label, ensure_ascii=False)}]},
                                          "finishReason": "STOP"}]})
 

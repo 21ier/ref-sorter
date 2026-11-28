@@ -39,7 +39,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import purfile  # noqa: E402
 
-ENGINE_VERSION = "1.2.2"
+ENGINE_VERSION = "1.2.3"
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POINTER = os.environ.get("REFSORT_POINTER") or os.path.expanduser("~/.config/refsort/home")
@@ -2882,7 +2882,7 @@ def ask(prompt, default=""):
 
 
 def ask_yes(prompt, default=True):
-    ans = ask(prompt + (" (Y/n)" if default else " (y/N)"))
+    ans = ask(prompt + (" (Enter = 예 / n = 아니요)" if default else " (y = 예 / Enter = 아니요)"))
     return default if not ans else ans.lower().startswith(("y", "ㅛ", "예", "네", "응"))
 
 
@@ -2918,7 +2918,7 @@ def ai_setup(lib, open_browser=True, assume_yes=False, header="[Gemini 연결]")
             die("Gemini 연결을 끝내지 못했어요. 나중에 `refsort.py ai setup` 으로 다시 할 수 있어요.")
         store_gemini_key(key)
     ai_save(lib, provider="gemini")
-    print("  모델 고르는 중… (응답하는 모델을 좋은 것부터 하나씩 확인해요)")
+    print("  모델 고르는 중… (1~2분 걸릴 수 있어요)")
     try:
         model = choose_model(lib, key)
         print(f"  ✓ Gemini 연결됨 · 모델 {model} · 키는 맥 키체인({GEMINI_KEYCHAIN})에 저장")
@@ -3140,7 +3140,7 @@ def cmd_setup(args):
         print("[2/5] ! PureRef가 아직 없어요. https://www.pureref.com 에서 받아 응용 프로그램 폴더에 넣어 주세요.\n"
               "      (보드는 지금도 만들어지고, PureRef를 설치하면 바로 열 수 있어요)")
     default = resolve_home(None)
-    home = os.path.abspath(os.path.expanduser(args.library or (default if args.yes else ask("\n[3/5] 레퍼런스 폴더", default))))
+    home = os.path.abspath(os.path.expanduser(args.library or (default if args.yes else ask("\n[3/5] 레퍼런스 폴더 (그냥 Enter = 아래 기본 위치)", default))))
     r = subprocess.run([sys.executable, engine, "--home", home, "init"], text=True, capture_output=True)
     if r.returncode != 0:
         die("라이브러리를 만들지 못했어요:\n" + (r.stderr or r.stdout))
@@ -3170,7 +3170,8 @@ def cmd_setup(args):
             cmd_backup(lib, argparse.Namespace(action="setup", path=os.path.join(drives[0], "레퍼런스 백업"), every=3, keep=5))
     inbox = lib.p(lib.cfg["inbox"])
     print(f"\n✓ 설치 끝!\n  · 여기에 이미지를 넣으세요: {inbox}\n  · 정리된 보드: {lib.boards_dir()}/00_전체.pur (PureRef로 열기)\n"
-          f"  · 바로 정리: 터미널에서 python3 \"{engine}\" auto\n  · 지우기: README의 '제거' 참고")
+          f"  · 한 시간마다 알아서 정리하고 알림으로 알려 줘요. 바로 정리: python3 \"{engine}\" auto\n"
+          f"  · 문제가 생기거나 지우고 싶을 때: https://github.com/21ier/ref-sorter 의 '문제가 생겼을 때'")
     if not args.no_open:
         subprocess.run(["/usr/bin/open", inbox], capture_output=True)
 

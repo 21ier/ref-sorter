@@ -1,0 +1,90 @@
+# ref-sorter — 개발 문서
+
+이 플러그인을 **고치거나 기능을 더할 때** 먼저 읽는 문서. (쓰는 법은 SKILL.md, 설치는 README.md)
+저장소: https://github.com/21ier/ref-sorter
+
+## 구성
+| 무엇 | 위치 |
+|---|---|
+| 플러그인·마켓플레이스 매니페스트 | `.claude-plugin/plugin.json` (`"skills": ["./"]` — 이 폴더 자체가 스킬), `.claude-plugin/marketplace.json` (`source: "./"`) |
+| 스킬 지침 | `SKILL.md` — 스킬 이름 `ref-sorter:ref-sorter`. 엔진 경로는 스킬의 Base directory 기준(설치 위치가 사람마다 다름) |
+| 엔진 | `scripts/refsort.py` (CLI 전부), `scripts/purfile.py` (.pur 쓰기), `scripts/refimg.swift` → `scripts/refimg` (ImageIO·Vision 도우미) |
+| 도우미 바이너리 | `scripts/refimg` 유니버설(arm64+x86_64, macOS 14+), `scripts/refimg.sha256` = 소스 도장. `bin/` 에 두지 않는다(플러그인은 `bin/` 을 PATH에 올림). 도장이 소스와 같으면 그대로 쓰고, 다르면 `swiftc` 로 다시 빌드(실패해도 기존 바이너리가 있으면 계속 씀) |
+| 템플릿 | `templates/분류지침.md` (init 때 라이브러리에 복사 — 사용자가 고치는 사본), `templates/hourly-task.md` (매시간 예약 작업 prompt) |
+| 개발 도구 | `dev/build_refimg.sh` (유니버설 빌드+도장), `dev/mock_discord.py` (가짜 Discord API) |
+
+라이브러리(사용자 데이터)는 플러그인 밖에 있다: 기본 `~/Pictures/레퍼런스` (포인터 `~/.config/refsort/home`) —
+`00_인박스/`, `라이브러리/<분류>/`, `보드/`, `분류지침.md`, `사용법.md`(GUIDE_TEXT로 생성), `.refsort/`(config.json, catalog.json,
+pending.json, seen.json, discord_state.json, display_info.json, previews/, staging/, display/, sigs/, renders/).
+설정·상태는 전부 라이브러리 쪽이라 플러그인을 업데이트해도 사용자 데이터는 그대로다.
+
+## .pur 형식 메모 (PureRef 2.1.x 가 저장한 보드와 호환되도록 맞춘 내용)
+- PureRef가 **읽는** 보드는 SQLite(autosave 형식): `PRAGMA application_id=940753918`, `user_version=200101`, `auto_vacuum=1`.
+  PureRef가 **저장한** 보드는 다른 컨테이너(헤더 "2.1" + 페이지) → 우리는 쓰지 않고, 생성 보드에 덮여 있으면 `protect_board`가 `보드/_백업`으로 옮김.
+- 복합 값(QTransform, QRectF, QPainterPath, BigRational)은 Qt5 타입 ID의 QVariant를 QDataStream(big endian)으로 직렬화해 **Latin-1 TEXT**로 저장.
+- 이미지 아이템은 원점 중심(image_transform = translate(-w/2,-h/2)), image_bounds = 크롭 경로. data가 NULL이면 source 경로에서 읽음(링크 모드).
+- 노트 text = HTML(Qt rich text), 색은 `"#rrggbb"`/`"#aarrggbb"` 문자열. 그룹 background_color도 같은 형식. 자식 아이템 transform은 부모 기준 좌표(캡션 노트를 이미지의 자식으로 붙임 → 함께 움직임).
+
+## 흐름
+`ingest` (discord_sync → 소스 폴더 → scan_library: 라이브러리 폴더 직접 넣기/Finder 이동 → maybe_backup) → pending(+preview, OCR, 색 분석, 픽셀 서명)
+→ Claude가 분류지침대로 라벨 JSON → `apply`(canonical_sub, check_label 경고, 원본 이동, Discord ✅) → `build_all`
+보드: 분류 카드(skyline 배치) 안에 세부분류 줄, 줄은 justified rows. 정렬: 기본 날짜순(왼→오 = 오래된→최신), 분류별 `order:"color"` 가능(컬러·텍스처).
+캡션(이미지의 자식 노트): `올린 날짜  제목` + 단색 위주/컬러 분류면 `■ #HEX`. `00_최근 추가`는 날짜별 타임라인(왼쪽 오래된 날).
+
+### 중복
+- 같은 파일(md5 앞 12자리 = id)이나 64×64 픽셀 서명이 같은 이미지(크기 같고 최대 차이 ≤ 12)는 넣지 않는다.
+- Discord 메시지는 📥 받음 · ✅ 정리됨 · 🔁 중복이라 건너뜀(config `discord.react`/`react_done`/`react_dup`). 경고에 기존 레퍼런스 제목을 붙인다.
+
+### 백업 (`maybe_backup` ← `ingest` 끝, 잠금 안에서)
+- 기한: `state.last_backup` + `every_days` − 30분(매시간 실행의 1~2분 지터 때문에 한 시간씩 밀리지 않게). 실패하면
+  `last_backup_error` 를 남기고 `! 백업 실패` 줄 → 다음 정리 때 다시 시도. 성공하면 지움.
+- 만들기: `build_board(embed=True)` 로 `.refsort/backup-*/` 에 먼저 쓰고 → 백업 폴더에 `.<이름>.part` 로 복사 → `os.replace`.
+- 정리: `backup_files` 가 `<master>_YYYY-MM-DD.pur` 만 고른다. 드라이브가 파일 이름을 NFD로 돌려줄 수 있어 NFC로 맞춰 비교.
+  `os.remove` 는 드라이브 휴지통으로 간다. 그 밖의 파일은 절대 건드리지 않음.
+- 막아 둔 것: 백업 폴더가 소스 폴더·라이브러리와 겹치면 `backup setup` 거부, 소스가 백업 폴더와 겹치거나 드라이브 전체면 `sources add` 거부.
+
+### 구글 드라이브 폴더의 특성
+- 맥의 드라이브 파일은 대부분 '온라인 전용'(`stat -f %Sf` → `compressed,dataless`). Python `open`/`shutil.copy2` 로 읽으면
+  자동으로 내려받아진다. 읽기 실패(OSError)는 `unreadable` 로 모아 `! 아직 읽지 못한 파일` 로 보고하고 다음에 다시.
+- `apply` 뒤 원본을 `_정리됨/` 으로 옮기다 실패해도 멈추지 않는다(다음 `ingest` 가 중복으로 찾아 옮김).
+- 경로에 `/Library/CloudStorage/` 가 있으면 경고에 "드라이브 앱 실행·로그인 확인" 안내가 붙는다(`cloud_hint`).
+
+## 테스트 (사용자 데이터 건드리지 않기)
+```bash
+export REFSORT_POINTER=<스크래치>/pointer REFSORT_NO_SYSTEM_TRASH=1   # 실제 ~/.config 포인터·휴지통 보호
+RS=<이 저장소>/scripts/refsort.py; H=<스크래치>/testhome
+$RS --home "$H" init && cp 이미지들 "$H/00_인박스/" && touch -t 202601010000 "$H/00_인박스/"*   # 3초 이내 수정 파일은 건너뜀
+$RS --home "$H" ingest → 라벨 JSON 작성 → $RS --home "$H" apply labels.json → $RS --home "$H" render --out x.png → 이미지 확인
+```
+- Discord: `dev/mock_discord.py <루트> <포트>` + `REFSORT_DISCORD_API=http://127.0.0.1:<포트>/api/v10 REFSORT_DISCORD_TOKEN=TESTTOKEN`
+  (루트에 messages.json, cdn/ 파일. 채널 ID 112233445566778899, 길드 998877665544332211). 봇이 단 반응은 `<루트>/reactions.log`.
+  중복 시험: 같은 파일(📥 없이 🔁), `sips -s format png` 로 다시 저장한 같은 사진(🔁), 새 사진+중복 한 메시지(📥+🔁).
+- 구글 드라이브 흉내: `<스크래치>/fake/Library/CloudStorage/GoogleDrive-test/내 드라이브/PureRef Inbox` 를 만들어
+  `sources add drive … --after archive` (경로에 CloudStorage 가 있어야 드라이브 전체 거부·`cloud_hint` 도 시험됨). `chmod 000` 파일로 읽기 실패 시험.
+- 백업: `backup setup <가짜 드라이브>/PureRef Backup --keep 2` → `ingest`(첫 백업) → config.json 의 `state.last_backup` 을
+  2일 23시간 전(기한 아님)·2일 23시간 40분 전(기한)으로 바꿔 `ingest`. 오래된 날짜 이름 파일(NFD 이름 하나)과 다른 파일을 넣고 `backup now` 로 정리 확인.
+  자체 포함 확인은 테스트 라이브러리의 `라이브러리/` 를 잠시 다른 이름으로 바꾸고 백업 보드를 `render`.
+- `render`는 사용자 설정과 분리된 PureRef 인스턴스(HOME/CFFIXED_USER_HOME/TMPDIR 교체)로 PNG를 만든다. 사용자의 열린 PureRef엔 영향 없음.
+- 플러그인 검사·설치 시험은 실제 설정을 건드리지 않게 `CLAUDE_CONFIG_DIR=<스크래치>/cc-config` 를 붙여서:
+  `claude plugin validate .` → `claude plugin marketplace add <이 저장소>` → `claude plugin install ref-sorter@ref-sorter`.
+
+## 배포
+1. 엔진·문서 고침 → 위 테스트.
+2. `scripts/refimg.swift` 를 고쳤으면 `dev/build_refimg.sh` (유니버설 빌드 + `scripts/refimg.sha256`).
+3. `.claude-plugin/plugin.json` 과 `marketplace.json` 의 `version` 을 함께 올림 → `claude plugin validate .` → 커밋·푸시.
+4. 받은 사람은 `claude plugin update ref-sorter@ref-sorter`(또는 `/plugin` 화면)로 업데이트. 라이브러리·설정은 그대로.
+- 예약 작업 prompt(`templates/hourly-task.md`)는 스킬을 불러와 Base directory 를 쓰므로, 업데이트로 설치 경로가 바뀌어도 그대로 동작한다.
+  prompt 자체를 바꿨다면 사용자 예약 작업은 자동으로 안 바뀐다 → 릴리스 노트에 "예약 작업 다시 만들기" 안내.
+
+## 설계 원칙
+- PureRef 와 무관한 비공식 도구다. 이름·문서에서 PureRef 를 제품명처럼 쓰지 않고 "PureRef 보드용"처럼 호환 설명으로만 쓴다(상표).
+- PureRef 프로그램 자체는 뜯어보지 않는다(디컴파일·디스어셈블 금지 — PureRef EULA). 형식은 보드 파일을 보고 맞추고, 렌더는 PureRef 의 명령줄 기능만 쓴다.
+- PureRef 프로그램이나 그 파일을 저장소에 넣지 않는다. 사용자가 직접 설치한다.
+- 답은 한국어. 보드를 사용자 PureRef에서 `open` 하지 않기(Finder 표시는 `open -R`). 토큰을 채팅으로 받지 않기.
+- 사용자 파일을 지우지 않기(옮기기만). 다운로드는 사용자가 준 URL·연결한 Discord 채널만.
+- 기본값: 캡션 날짜+제목, 왼쪽→오른쪽 최신, 컬러·텍스처만 색 순, 단색 위주 이미지엔 색 코드, `copy`(문구·카피) 분류 포함.
+
+## 후보
+- 세로로 긴 이미지 아래 캡션이 이미지 폭에 맞춰 두 줄로 나뉨 — 다듬을 후보
+- 백업은 보드만(이미지 최대 2560px). 원본·`catalog.json` 백업 옵션
+- 아이콘(`.claude-plugin/icon.png`)·LICENSE — 공식 플러그인 디렉터리에 낼 때 필요

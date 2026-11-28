@@ -39,7 +39,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import purfile  # noqa: E402
 
-ENGINE_VERSION = "1.2.0"
+ENGINE_VERSION = "1.2.1"
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POINTER = os.environ.get("REFSORT_POINTER") or os.path.expanduser("~/.config/refsort/home")
@@ -2854,7 +2854,7 @@ def ai_setup(lib, open_browser=True, assume_yes=False, header="[Gemini 연결]")
                 key = getpass.getpass("API 키 붙여 넣고 Enter(화면에는 안 보여요): ").strip()
             except EOFError:
                 key = ""
-            if not re.fullmatch(r"[A-Za-z0-9_\-]{20,}", key or ""):
+            if not (key and key.isascii() and re.fullmatch(r"\S{20,}", key)):  # AIza…·AQ.… — the API decides
                 print("  키 모양이 아니에요. 복사한 키 전체를 다시 붙여 넣어 주세요.")
                 continue
             try:

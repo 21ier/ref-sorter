@@ -109,6 +109,12 @@ $RS where                                           # Bash 호출마다 RS 줄�
 - `ingest` 출력의 `백업 완료: …` 줄은 보고에 한 줄로 넣고, `! 백업 실패` 는 경고로 보고한다(다음 정리 때 다시 시도).
 - 백업은 보드만이다. 원본 파일(`라이브러리/`)과 분류 정보(`.refsort/catalog.json`)는 맥에만 있다.
 
+## Claude 없이 쓰는 사람 (Gemini 모드)
+
+Claude가 분류할 때는 필요 없다. Claude가 없는 사람에게 권할 때는 README 의 "B. Claude 없이 쓰기"(설치 한 줄)를 안내한다.
+그 방식에서는 `auto`(가져오기 + Gemini 분류)가 launchd 로 매시간 돈다. 상태는 `$RS ai`, `$RS schedule`, `$RS check`.
+한 라이브러리에 Claude 예약 작업과 Gemini 자동 실행을 함께 켜지 않는다(둘 중 하나만).
+
 ## 수정 · 검색 · 모음 · 점검
 
 ```bash

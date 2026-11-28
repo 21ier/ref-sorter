@@ -11,7 +11,8 @@
 | 엔진 | `scripts/refsort.py` (CLI 전부), `scripts/purfile.py` (.pur 쓰기), `scripts/refimg.swift` → `scripts/refimg` (ImageIO·Vision 도우미) |
 | 도우미 바이너리 | `scripts/refimg` 유니버설(arm64+x86_64, macOS 14+), `scripts/refimg.sha256` = 소스 도장. `bin/` 에 두지 않는다(플러그인은 `bin/` 을 PATH에 올림). 도장이 소스와 같으면 그대로 쓰고, 다르면 `swiftc` 로 다시 빌드(실패해도 기존 바이너리가 있으면 계속 씀) |
 | 템플릿 | `templates/분류지침.md` (init 때 라이브러리에 복사 — 사용자가 고치는 사본), `templates/hourly-task.md` (매시간 예약 작업 prompt) |
-| 개발 도구 | `dev/build_refimg.sh` (유니버설 빌드+도장), `dev/mock_discord.py` (가짜 Discord API) |
+| 개발 도구 | `dev/build_refimg.sh` (유니버설 빌드+도장), `dev/mock_discord.py` (가짜 Discord API), `dev/mock_gemini.py` (가짜 Gemini API) |
+| Claude 없이 쓰는 설치 | `install.sh` (터미널 한 줄 `curl …` 을 bash 로 파이프, 받은 폴더에서도 동작), `설치.command` (더블클릭 → install.sh) |
 
 라이브러리(사용자 데이터)는 플러그인 밖에 있다: 기본 `~/Pictures/레퍼런스` (포인터 `~/.config/refsort/home`) —
 `00_인박스/`, `라이브러리/<분류>/`, `보드/`, `분류지침.md`, `사용법.md`(GUIDE_TEXT로 생성), `.refsort/`(config.json, catalog.json,
@@ -49,6 +50,26 @@ pending.json, seen.json, discord_state.json, display_info.json, previews/, stagi
 - `apply` 뒤 원본을 `_정리됨/` 으로 옮기다 실패해도 멈추지 않는다(다음 `ingest` 가 중복으로 찾아 옮김).
 - 경로에 `/Library/CloudStorage/` 가 있으면 경고에 "드라이브 앱 실행·로그인 확인" 안내가 붙는다(`cloud_hint`).
 
+## Claude 없이: Gemini API 모드
+- `setup` (install.sh 가 부름): 엔진을 `~/Library/Application Support/ref-sorter/{scripts,templates}` 에 복사 → PureRef 확인 → `init`
+  → `ai_setup`(키 숨김 입력, `pick_gemini_model` 로 키 검증, 키체인 `refsort-gemini-api`) → `install_agent`(launchd) → (선택) 드라이브 `레퍼런스 인박스`·`레퍼런스 백업`.
+  다시 실행하면 프로그램만 바뀌고 라이브러리·설정·키는 그대로.
+- `auto --log --notify` = `ingest` + `run_autolabel`(40개씩 최대 5번). launchd `com.ref-sorter.auto`: 60분마다 + 로그인할 때,
+  `/usr/bin/python3 <APP_DIR>/scripts/refsort.py --home <라이브러리> auto --log --notify`. 로그 `.refsort/auto.log`(1MB 넘으면 .1 로), launchd 자체 출력 `auto-launchd.log`.
+- `run_autolabel`: 대기 항목마다 generateContent 한 번 — systemInstruction = AI_RULES + 분류 목록(쓰는 중·권장) + 사용자 분류지침.md 전문,
+  user parts = 항목 설명(이름·출처·힌트·OCR 600자·색) + 미리보기 inlineData. `responseSchema`(category enum = 분류 id)로 JSON 강제.
+  confidence < 0.6 이면 `확인필요`. 요청 사이 `ai.delay`(기본 6초, 무료 등급 분당 한도).
+  오류: 404 → 모델 다시 고름(`gemini-flash-latest` 우선, 없으면 가장 새 안정 Flash) · 분당 한도 429/5xx/연결 → 기다렸다 2번 더
+  (분당 한도면 남은 요청 간격을 1.5배·최소 10초로) · 하루 한도 429(QuotaFailure 의 quotaId 에 PerDay, 또는 메시지에 per day)
+  → 다시 시도하지 않고 멈춘 뒤 `ai.quota_until`(태평양 시간 자정+5분을 현지 시각으로)까지 API 를 부르지 않음 ·
+  응답 거부(SAFETY)·읽을 수 없는 답 → `ai_fallback_label`(기타·확인필요) · 키 오류 → 멈추고 `ai.last_error` 기록(다음 실행에서 다시).
+  라벨은 임시 JSON 으로 `cmd_apply` 에 넘겨 Claude 경로와 똑같이 반영한다.
+- 상태: config `ai` {provider, model, schedule_minutes, delay, last_run, last_error, quota_until, alerted} — `ai_save` 가 잠금 안에서 디스크 값을 다시 읽어 합친다.
+- 멈춰도 그때까지 받은 라벨은 `cmd_apply` 로 반영돼 보드에 바로 그려진다(나머지는 대기로 남아 다음 실행에서 이어감).
+- 알림(`--notify`): 정리된 게 있을 때마다 한 번, 문제(키·하루 한도)는 `alert_once` 로 종류별 하루 한 번.
+- install.sh: 명령어 도구가 없으면 `xcode-select --install` 을 띄우고 설치가 끝날 때까지 10초마다 확인하다 이어서 진행(최대 1시간).
+- 명령: `ai status|setup|test|off`, `schedule status|install|remove [--every 분]`, `autolabel`, `auto`.
+
 ## 테스트 (사용자 데이터 건드리지 않기)
 ```bash
 export REFSORT_POINTER=<스크래치>/pointer REFSORT_NO_SYSTEM_TRASH=1   # 실제 ~/.config 포인터·휴지통 보호
@@ -65,6 +86,14 @@ $RS --home "$H" ingest → 라벨 JSON 작성 → $RS --home "$H" apply labels.j
   2일 23시간 전(기한 아님)·2일 23시간 40분 전(기한)으로 바꿔 `ingest`. 오래된 날짜 이름 파일(NFD 이름 하나)과 다른 파일을 넣고 `backup now` 로 정리 확인.
   자체 포함 확인은 테스트 라이브러리의 `라이브러리/` 를 잠시 다른 이름으로 바꾸고 백업 보드를 `render`.
 - `render`는 사용자 설정과 분리된 PureRef 인스턴스(HOME/CFFIXED_USER_HOME/TMPDIR 교체)로 PNG를 만든다. 사용자의 열린 PureRef엔 영향 없음.
+- Gemini 모드: `dev/mock_gemini.py <루트> <포트>` + `REFSORT_GEMINI_API=http://127.0.0.1:<포트>/v1beta REFSORT_GEMINI_KEY=TESTKEY`,
+  실제 홈을 안 건드리게 `REFSORT_APP_DIR=<스크래치>/app REFSORT_LAUNCHAGENTS_DIR=<스크래치>/LaunchAgents REFSORT_NO_LAUNCHCTL=1` 을 함께.
+  `bash install.sh --yes --library <스크래치>/lib --no-drive --no-open` → 인박스에 넣고 `auto --log`(`--notify` 는 실제 알림이 뜨니 빼기).
+  `<루트>/answers.json`(파일 이름 등으로 고르는 정답), `touch <루트>/fail429`(429 한 번), `touch <루트>/block`(SAFETY 한 번),
+  config 의 `ai.model` 을 없는 이름으로(404 → 다시 고르기), 틀린 `REFSORT_GEMINI_KEY`(멈춤·오류 기록). 요청 모양은 `<루트>/requests.log`.
+  `echo N > <루트>/daily_after`(N번 답한 뒤부터 하루 한도 429), 알림은 `REFSORT_NOTIFY_LOG=<파일>` 이면 화면 대신 파일에 적힌다.
+  명령어 도구 기다리기 시험: `REF_SORTER_TEST_CLT_FLAG=<없는 파일> REF_SORTER_TEST_POLL=1 bash install.sh …` 를 돌리고 몇 초 뒤 그 파일을 만든다.
+  config 의 `ai.delay` 를 0으로 두면 빨라진다.
 - 플러그인 검사·설치 시험은 실제 설정을 건드리지 않게 `CLAUDE_CONFIG_DIR=<스크래치>/cc-config` 를 붙여서:
   `claude plugin validate .` → `claude plugin marketplace add <이 저장소>` → `claude plugin install ref-sorter@ref-sorter`.
 
@@ -87,4 +116,6 @@ $RS --home "$H" ingest → 라벨 JSON 작성 → $RS --home "$H" apply labels.j
 ## 후보
 - 세로로 긴 이미지 아래 캡션이 이미지 폭에 맞춰 두 줄로 나뉨 — 다듬을 후보
 - 백업은 보드만(이미지 최대 2560px). 원본·`catalog.json` 백업 옵션
-- 아이콘(`.claude-plugin/icon.png`)·LICENSE — 공식 플러그인 디렉터리에 낼 때 필요
+- 아이콘(`.claude-plugin/icon.png`) — 공식 플러그인 디렉터리에 낼 때 필요
+- Gemini 모드는 실제 키로 아직 시험하지 않았다(가짜 서버로만). 첫 실사용 때 `ai test` 와 `auto` 결과를 확인할 것
+- 드라이브를 연결한 Gemini 모드에서 launchd 의 python3 가 드라이브 폴더에 처음 접근할 때 맥이 권한을 물을 수 있음

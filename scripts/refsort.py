@@ -11,10 +11,12 @@ Typical flow (driven by the ref-sorter Claude skill):
   ingest -> (Claude looks at each preview and labels it) -> apply labels.json -> boards rebuilt
 """
 import argparse
+import base64
 import colorsys
 import contextlib
 import datetime as dt
 import fcntl
+import getpass
 import glob
 import hashlib
 import html
@@ -2338,6 +2340,20 @@ def cmd_check(lib, args):
                 ok.append(f"Discord 봇 '{me.get('username')}' → " + ", ".join("#" + c.get("name", "") for c in dc["channels"]))
             except DiscordError as e:
                 warn.append(f"Discord: {e}")
+    ai = lib.cfg.get("ai") or {}
+    if ai.get("provider") == "gemini":
+        if gemini_key():
+            ok.append(f"Gemini 자동 분류: 모델 {ai.get('model', '?')} · 마지막 {(ai.get('last_run') or '-')[:16].replace('T', ' ')}")
+        else:
+            warn.append("Gemini API 키가 키체인에 없어요 → `ai setup`")
+        if ai.get("last_error"):
+            warn.append(f"최근 자동 분류 오류: {ai['last_error']}")
+        if (ai.get("quota_until") or "") > now_iso():
+            warn.append(f"오늘 Gemini 무료 한도를 다 썼어요 → {ai['quota_until'][5:16].replace('T', ' ')} 이후 자동으로 이어서 정리")
+        if os.path.exists(agent_plist()):
+            ok.append(f"매시간 자동 실행 등록됨({ai.get('schedule_minutes', 60)}분마다)")
+        else:
+            warn.append("매시간 자동 실행이 꺼져 있어요 → `schedule install`")
     if os.path.exists(lib.guide_path()):
         ok.append(f"분류지침: {lib.guide_path()}")
     else:
@@ -2415,6 +2431,575 @@ def cmd_reindex(lib, args):
           + (" · 색 분석 다시 계산" if args.colors else ""))
     if n_date or args.colors:
         build_all(lib, quiet=True)
+
+
+# ----------------------------------------------------------------------------- without Claude: Gemini API
+# `autolabel` asks the Gemini API to label pending items the way the skill would (분류지침 + taxonomy + preview),
+# `auto` = ingest + autolabel (run every hour by a launchd agent, see `schedule`), `setup` = the guided installer.
+GEMINI_API = os.environ.get("REFSORT_GEMINI_API", "https://generativelanguage.googleapis.com/v1beta")
+GEMINI_KEYCHAIN = "refsort-gemini-api"
+GEMINI_KEY_PAGE = "https://aistudio.google.com/apikey"
+APP_DIR = os.path.expanduser(os.environ.get("REFSORT_APP_DIR") or "~/Library/Application Support/ref-sorter")
+AGENT_LABEL = "com.ref-sorter.auto"
+LAUNCH_AGENTS = os.path.expanduser(os.environ.get("REFSORT_LAUNCHAGENTS_DIR") or "~/Library/LaunchAgents")
+AI_PRIVACY = ("  · 정리할 때마다 레퍼런스 미리보기(최대 1024px)·이미지 속 글자·분류지침이 구글 Gemini로 전송돼요.\n"
+              "  · 무료로 쓰면 구글이 보낸 내용을 서비스 개선에 쓸 수 있어요(구글 약관). 민감한 이미지는 넣지 마세요.")
+AI_RULES = """너는 디자인·아이디어 레퍼런스를 분류하는 담당자다. 사용자가 모은 레퍼런스 하나를 보고 아래 [분류지침]을 그대로 따라
+라벨을 붙인다. 답은 지정된 JSON 하나로만 한다.
+- category: [분류 목록]의 id 중 하나.
+- subcategory: 그 분류의 '쓰는 중' 목록에서 먼저 고르고, 없으면 '권장' 목록에서, 그래도 맞는 게 없을 때만 새로 2~8자 명사구로.
+- title(20자 안팎), tags(3~6개), mood(1~3개, 맞는 게 없으면 빈 배열), note(한 줄)는 한국어로 쓴다.
+- 이미지 속 글(시·글)을 길게 옮겨 적지 않는다. 직접 인용은 10자 이내.
+- confidence: 이 분류가 맞다는 확신(0~1).
+"""
+
+
+class AIError(Exception):
+    def __init__(self, msg, kind="error", retry_after=None):
+        super().__init__(msg)
+        self.kind, self.retry_after = kind, retry_after  # kind: key | quota | model | retry | blocked | error
+
+
+def gemini_key():
+    if os.environ.get("REFSORT_GEMINI_KEY"):  # tests only
+        return os.environ["REFSORT_GEMINI_KEY"]
+    r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", GEMINI_KEYCHAIN, "-w"],
+                       capture_output=True, text=True)
+    key = r.stdout.strip()
+    return key if r.returncode == 0 and key else None
+
+
+def store_gemini_key(key):
+    r = subprocess.run(["/usr/bin/security", "add-generic-password", "-U", "-a", os.environ.get("USER") or "refsort",
+                        "-s", GEMINI_KEYCHAIN, "-w", key], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise AIError("키체인에 저장하지 못했어요: " + (r.stderr.strip() or f"코드 {r.returncode}"))
+
+
+def gemini_call(key, method, path, body=None, timeout=120):
+    req = urllib.request.Request(GEMINI_API + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"x-goog-api-key": key, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+        try:
+            return json.loads(raw or b"{}")
+        except ValueError:
+            raise AIError("Gemini 응답을 읽지 못했어요", "retry")
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            err = json.loads(raw).get("error") or {}
+        except ValueError:
+            err = {}
+        msg = str(err.get("message") or raw[:300] or e)
+        if e.code in (401, 403) or (e.code == 400 and "api key" in msg.lower()):
+            raise AIError("Gemini API 키가 올바르지 않거나 권한이 없어요 → `ai setup` 으로 다시 넣어 주세요", "key")
+        if e.code == 404:
+            raise AIError(f"Gemini 모델을 찾지 못했어요: {msg[:200]}", "model")
+        if e.code == 429:  # per-minute limit (wait a bit) or the daily free quota (wait for tomorrow)
+            delay, daily = 30.0, "per day" in msg.lower() or "perday" in msg.lower()
+            for d in err.get("details") or []:
+                m = re.match(r"(\d+(?:\.\d+)?)s$", str(d.get("retryDelay", "")))
+                if m:
+                    delay = float(m.group(1))
+                daily = daily or any("perday" in str(v.get("quotaId", "")).lower() for v in d.get("violations") or [])
+            raise AIError(f"Gemini 사용 한도에 걸렸어요: {msg[:200]}", "daily" if daily else "quota", delay)
+        raise AIError(f"Gemini 오류 {e.code}: {msg[:300]}", "retry" if e.code >= 500 else "error")
+    except (urllib.error.URLError, OSError) as e:
+        raise AIError(f"Gemini에 연결하지 못했어요: {e}", "retry")
+
+
+def pick_gemini_model(key):
+    """The alias that tracks the latest Flash model when there is one, else the newest stable Flash model."""
+    names, token = [], None
+    for _ in range(5):
+        res = gemini_call(key, "GET", "/models?pageSize=1000" + (f"&pageToken={urllib.parse.quote(token)}" if token else ""))
+        names += [m["name"].split("/", 1)[-1] for m in res.get("models") or []
+                  if "generateContent" in (m.get("supportedGenerationMethods") or [])]
+        token = res.get("nextPageToken")
+        if not token:
+            break
+    if "gemini-flash-latest" in names:
+        return "gemini-flash-latest"
+    bad = ("lite", "image", "tts", "audio", "live", "embedding", "thinking", "8b", "exp", "learnlm", "nano")
+
+    def score(n):
+        m = re.match(r"gemini-(\d+(?:\.\d+)?)-flash(.*)$", n)
+        if not m or any(b in n for b in bad):
+            return None
+        return (0 if "preview" in m.group(2) else 1, float(m.group(1)), 1 if not m.group(2) else 0)
+    ranked = sorted((s, n) for n in names for s in [score(n)] if s)
+    if ranked:
+        return ranked[-1][1]
+    if any("flash" in n for n in names):
+        return next(n for n in names if "flash" in n)
+    raise AIError("쓸 수 있는 Gemini 모델을 찾지 못했어요", "model")
+
+
+def ai_taxonomy_text(lib):
+    counts = {}
+    for it in lib.catalog["items"].values():
+        if it.get("subcategory"):
+            c = counts.setdefault(it["category"], {})
+            c[it["subcategory"]] = c.get(it["subcategory"], 0) + 1
+    lines = []
+    for c in lib.cats():
+        ex = counts.get(c["id"], {})
+        rec = [s for s in cat_subs(c) if s not in ex]
+        line = f"- {c['id']}: {c['label']} — {c.get('desc', '')}"
+        if c.get("not"):
+            line += f" / 아님: {c['not']}"
+        if ex:
+            line += " / 쓰는 중: " + ", ".join(k for k, _ in sorted(ex.items(), key=lambda kv: -kv[1]))
+        if rec:
+            line += " / 권장: " + ", ".join(rec)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def ai_system_prompt(lib):
+    guide = lib.guide_path()
+    text = open(guide, encoding="utf-8").read() if os.path.exists(guide) else ""
+    return AI_RULES + "\n[분류 목록]\n" + ai_taxonomy_text(lib) + ("\n\n[분류지침]\n" + text if text else "")
+
+
+def ai_item_parts(lib, it):
+    kind = {"image": "이미지", "link": "링크", "text": "메모"}.get(it["kind"], it["kind"])
+    lines = ["[레퍼런스]", f"종류: {kind}", f"파일 이름: {it.get('original_name', '')}", f"들어온 곳: {it.get('source', '')}"]
+    if it.get("hint"):
+        lines.append(f"힌트(사용자가 함께 쓴 글이나 폴더 이름): {it['hint']}")
+    cat = lib.cat(it.get("adopt_category")) if it.get("adopt_category") else None
+    if cat:
+        lines.append(f"사용자가 '{cat['label']}' 폴더에 직접 넣었다 → category 는 반드시 {cat['id']}")
+    if it["kind"] == "image":
+        lines.append(f"크기: {it.get('w')}x{it.get('h')} · 색: {', '.join(it.get('tone_tags', []))} {it.get('hue_name', '')}".rstrip())
+        if it.get("ocr"):
+            lines.append("이미지 속 글자(OCR): " + re.sub(r"\s+", " ", it["ocr"])[:600])
+    elif it["kind"] == "link":
+        lines.append(f"주소: {it.get('url', '')}" + (f" · 제목: {it['link_title']}" if it.get("link_title") else ""))
+    else:
+        lines.append("내용: " + it.get("text", "")[:1500])
+    parts = [{"text": "\n".join(lines)}]
+    preview = lib.p(it["preview"]) if it["kind"] == "image" and it.get("preview") else ""
+    if preview and os.path.exists(preview):
+        mime = "image/png" if preview.lower().endswith(".png") else "image/jpeg"
+        with open(preview, "rb") as f:
+            parts.append({"inlineData": {"mimeType": mime, "data": base64.b64encode(f.read()).decode()}})
+    return parts
+
+
+def ai_schema(lib):
+    s = {"type": "STRING"}
+    keys = ["category", "subcategory", "title", "tags", "mood", "note", "confidence"]
+    return {"type": "OBJECT", "required": keys, "propertyOrdering": keys, "properties": {
+        "category": {"type": "STRING", "enum": [c["id"] for c in lib.cats()]}, "subcategory": s, "title": s,
+        "tags": {"type": "ARRAY", "items": s}, "mood": {"type": "ARRAY", "items": s}, "note": s,
+        "confidence": {"type": "NUMBER"}}}
+
+
+def ai_label_item(lib, key, model, system, it):
+    body = {"systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": ai_item_parts(lib, it)}],
+            "generationConfig": {"responseMimeType": "application/json", "responseSchema": ai_schema(lib),
+                                 "temperature": 0.2}}
+    res = gemini_call(key, "POST", f"/models/{model}:generateContent", body)
+    cands = res.get("candidates") or []
+    text = "".join(p.get("text", "") for p in ((cands[0].get("content") or {}).get("parts") or [] if cands else [])
+                   if not p.get("thought"))
+    if not text.strip():
+        why = (cands[0].get("finishReason") if cands else None) or (res.get("promptFeedback") or {}).get("blockReason")
+        raise AIError(f"Gemini가 답하지 않았어요({why or '빈 응답'})", "blocked")
+    try:
+        lab = json.loads(text)
+    except ValueError:
+        m = re.search(r"\{.*\}", text, re.S)
+        try:
+            lab = json.loads(m.group(0)) if m else None
+        except ValueError:
+            lab = None
+    if not isinstance(lab, dict):
+        raise AIError("Gemini 답을 읽지 못했어요", "blocked")
+    tags = normalize_list(lab.get("tags"))
+    try:
+        conf = float(lab.get("confidence", 1))
+    except (TypeError, ValueError):
+        conf = 1.0
+    if conf < 0.6 and "확인필요" not in tags:
+        tags.append("확인필요")
+    return {"id": it["id"], "category": lab.get("category"), "subcategory": nfc(str(lab.get("subcategory") or "")).strip(),
+            "title": nfc(str(lab.get("title") or "")).strip()[:40], "tags": tags,
+            "mood": normalize_list(lab.get("mood"))[:3], "note": nfc(str(lab.get("note") or "")).strip()[:200], "project": ""}
+
+
+def ai_fallback_label(it, why):
+    """When Gemini will not label an item (blocked, unreadable answer): file it under 기타 to look at later."""
+    return {"id": it["id"], "category": "etc" if it["kind"] == "image" else "idea", "subcategory": "",
+            "title": os.path.splitext(it.get("original_name", ""))[0][:30] or "레퍼런스", "tags": ["확인필요"],
+            "mood": [], "note": f"AI가 분류하지 못함({why})"[:200], "project": ""}
+
+
+def ai_save(lib, **fields):
+    with lib.locked():
+        cur = load_json(lib.cfg_path)  # re-read: another run may have changed the config meanwhile
+        cur.setdefault("ai", {}).update(fields)
+        for k in [k for k, v in cur["ai"].items() if v is None]:
+            del cur["ai"][k]
+        save_json(lib.cfg_path, cur)
+        lib.cfg = cur
+
+
+def next_quota_reset():
+    """Gemini's daily free quota resets at midnight Pacific time: that moment (+5 min) in local time."""
+    try:
+        from zoneinfo import ZoneInfo
+        now = dt.datetime.now(ZoneInfo("America/Los_Angeles"))
+        reset = (now + dt.timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
+        return reset.astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+    except Exception:
+        return (dt.datetime.now() + dt.timedelta(hours=6)).replace(microsecond=0).isoformat()
+
+
+def run_autolabel(lib, limit=40):
+    """Label up to `limit` pending items with Gemini and file them (apply).
+    Returns (filed, notes, stop, alerts); alerts = [(kind, message)] worth a notification."""
+    ai = lib.cfg.get("ai") or {}
+    key = gemini_key()
+    if not key:
+        return 0, ["Gemini API 키가 없어요 → `ai setup`"], True, [("key", "Gemini API 키가 없어요. 설치를 다시 실행해 주세요.")]
+    pend = sorted(lib.pending["items"].values(), key=lambda i: i.get("found", ""))[:limit]
+    if not pend:
+        return 0, [], False, []
+    until = ai.get("quota_until")
+    if until and until > now_iso():  # daily quota used up: wait for the reset instead of knocking every hour
+        return 0, [f"오늘 Gemini 무료 한도를 다 써서 {until[5:16].replace('T', ' ')} 이후에 이어서 정리해요 "
+                   f"(대기 {len(lib.pending['items'])}개)"], True, []
+    notes, labels, stop, alerts, daily = [], [], False, [], False
+    try:
+        model = ai.get("model") or pick_gemini_model(key)
+    except AIError as e:
+        ai_save(lib, last_error=f"{now_iso()} {e}")
+        return 0, [str(e)], True, ([("key", str(e))] if e.kind == "key" else [])
+    system, delay = ai_system_prompt(lib), float(ai.get("delay", 6))
+    for n, it in enumerate(pend):
+        if n:
+            time.sleep(delay)  # free tier: about 10 requests a minute
+        for attempt in range(4):
+            try:
+                labels.append(ai_label_item(lib, key, model, system, it))
+                break
+            except AIError as e:
+                if e.kind == "model" and attempt == 0:
+                    try:
+                        model = pick_gemini_model(key)
+                        ai_save(lib, model=model)
+                        continue
+                    except AIError as e2:
+                        e = e2
+                if e.kind in ("quota", "retry") and attempt < 2:
+                    if e.kind == "quota":
+                        delay = max(delay * 1.5, 10)  # per-minute limit: slow down for the rest of this run
+                    time.sleep(min(e.retry_after or 15 * (attempt + 1), 90))
+                    continue
+                if e.kind == "blocked":
+                    labels.append(ai_fallback_label(it, str(e)))
+                    notes.append(f"{it.get('original_name')}: {e} → 기타·확인필요로 넣었어요")
+                    break
+                stop = True
+                if e.kind == "daily":  # no retries: nothing changes until the reset
+                    daily, until = True, next_quota_reset()
+                    left, at = len(lib.pending["items"]) - len(labels), until[5:16].replace("T", " ")
+                    msg = (f"오늘 Gemini 무료 한도를 다 썼어요. " + (f"{len(labels)}개까지 정리하고, 나머지 " if labels else "대기 ")
+                           + f"{left}개는 {at} 이후에 이어서 정리해요")
+                    ai_save(lib, quota_until=until)
+                    notes.append(msg)
+                    alerts.append(("daily", msg))
+                else:
+                    notes.append(str(e))
+                    if e.kind == "key":
+                        alerts.append(("key", str(e)))
+                break
+        if stop:
+            break
+    filed = 0
+    if labels:  # whatever was labelled before a stop is filed and drawn on the boards right away
+        fd, path = tempfile.mkstemp(prefix="autolabel-", suffix=".json", dir=lib.meta)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(labels, f, ensure_ascii=False)
+        try:
+            before = len(lib.catalog["items"])
+            cmd_apply(lib, argparse.Namespace(labels=path, no_build=False))
+            filed = len(lib.catalog["items"]) - before
+        finally:
+            os.remove(path)
+    done = dict(model=model, last_run=now_iso(), last_error=(f"{now_iso()} {notes[-1]}" if stop and not daily else None))
+    if not daily:
+        done["quota_until"] = None
+    ai_save(lib, **done)
+    return filed, notes, stop, alerts
+
+
+def notify(title, message):
+    """macOS notification (best effort)."""
+    if os.environ.get("REFSORT_NOTIFY_LOG"):  # tests: write it down instead of showing it
+        with open(os.environ["REFSORT_NOTIFY_LOG"], "a", encoding="utf-8") as f:
+            f.write(f"{title} | {message}\n")
+        return
+    with contextlib.suppress(Exception):
+        subprocess.run(["/usr/bin/osascript", "-e", "on run argv", "-e",
+                        "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run",
+                        title, message], capture_output=True, timeout=15)
+
+
+def alert_once(lib, kind, message):
+    """A problem notification at most once a day per kind (the hourly run would otherwise repeat it)."""
+    sent = dict((lib.cfg.get("ai") or {}).get("alerted") or {})
+    today = dt.date.today().isoformat()
+    if sent.get(kind) == today:
+        return
+    notify("레퍼런스 정리 — 확인 필요", message[:180])
+    sent[kind] = today
+    ai_save(lib, alerted=sent)
+
+
+def cmd_autolabel(lib, args):
+    filed, notes, _stop, _alerts = run_autolabel(lib, args.limit)
+    for n in notes:
+        print("  ! " + n)
+    if not filed and not notes:
+        print("분류 대기 없음")
+
+
+def cmd_auto(lib, args):
+    """ingest + autolabel in one go — what the hourly launchd agent runs (no Claude needed)."""
+    if args.log:
+        log = os.path.join(lib.meta, "auto.log")
+        if os.path.exists(log) and os.path.getsize(log) > 1_000_000:
+            os.replace(log, log + ".1")
+        sys.stdout = sys.stderr = open(log, "a", encoding="utf-8", buffering=1)
+    print(f"\n=== {now_iso().replace('T', ' ')} 자동 정리")
+    cmd_ingest(lib, argparse.Namespace(json=False))
+    total, notes, alerts = 0, [], []
+    for _ in range(5):  # 40 at a time, at most 200 per run
+        if not lib.pending["items"]:
+            break
+        filed, more, stop, more_alerts = run_autolabel(lib, args.limit)
+        total += filed
+        notes += more
+        alerts += more_alerts
+        if stop or not filed:
+            break
+    for n in notes:
+        print("  ! " + n)
+    print(f"자동 정리 끝: {total}개 정리 · 대기 {len(lib.pending['items'])}개")
+    if args.notify and total:
+        notify("레퍼런스 정리", f"새 레퍼런스 {total}개를 보드에 정리했어요.")
+    if args.notify:
+        for kind, message in alerts:
+            alert_once(lib, kind, message)
+
+
+def ask(prompt, default=""):
+    try:
+        ans = input(f"{prompt}" + (f" [{default}]" if default else "") + ": ").strip()
+    except EOFError:
+        return default
+    return ans or default
+
+
+def ask_yes(prompt, default=True):
+    ans = ask(prompt + (" (Y/n)" if default else " (y/N)"))
+    return default if not ans else ans.lower().startswith(("y", "ㅛ", "예", "네", "응"))
+
+
+def ai_setup(lib, open_browser=True, assume_yes=False, header="[Gemini 연결]"):
+    """Ask for a Gemini API key (hidden input), check it, keep it in the keychain, pick a model."""
+    print(f"\n{header}\n" + AI_PRIVACY)
+    key = gemini_key()
+    if key and not (assume_yes or ask_yes("이미 저장된 Gemini API 키가 있어요. 그대로 쓸까요?", True)):
+        key = None
+    model = None
+    if key:
+        model = pick_gemini_model(key)
+    else:
+        print("\n1) 브라우저에서 구글 계정으로 로그인한 뒤 'API 키 만들기(Create API key)'를 누르세요.\n"
+              "2) 만들어진 키를 복사(Copy)해서 여기에 붙여 넣으세요.")
+        if open_browser:
+            subprocess.run(["/usr/bin/open", GEMINI_KEY_PAGE], capture_output=True)
+        for _ in range(3):
+            try:
+                key = getpass.getpass("API 키 붙여 넣고 Enter(화면에는 안 보여요): ").strip()
+            except EOFError:
+                key = ""
+            if not re.fullmatch(r"[A-Za-z0-9_\-]{20,}", key or ""):
+                print("  키 모양이 아니에요. 복사한 키 전체를 다시 붙여 넣어 주세요.")
+                continue
+            try:
+                model = pick_gemini_model(key)
+                break
+            except AIError as e:
+                print("  " + str(e))
+        if not model:
+            die("Gemini 연결을 끝내지 못했어요. 나중에 `refsort.py ai setup` 으로 다시 할 수 있어요.")
+        store_gemini_key(key)
+    ai_save(lib, provider="gemini", model=model)
+    print(f"  ✓ Gemini 연결됨 · 모델 {model} · 키는 맥 키체인({GEMINI_KEYCHAIN})에 저장")
+    return model
+
+
+def cmd_ai(lib, args):
+    ai = lib.cfg.get("ai") or {}
+    if args.action == "setup":
+        try:
+            ai_setup(lib, open_browser=not args.no_open)
+        except AIError as e:
+            die(str(e))
+    elif args.action == "test":
+        key = gemini_key() or die("Gemini API 키가 없어요 → `ai setup`")
+        try:
+            model = ai.get("model") or pick_gemini_model(key)
+            res = gemini_call(key, "POST", f"/models/{model}:generateContent",
+                              {"contents": [{"role": "user", "parts": [{"text": "한 단어로 답해: 확인"}]}]})
+        except AIError as e:
+            die(str(e))
+        print(f"✓ Gemini 응답 정상 · 모델 {model}" + (" (빈 응답)" if not res.get("candidates") else ""))
+    elif args.action == "off":
+        with lib.locked():
+            lib.cfg.pop("ai", None)
+            lib.save_cfg()
+        print("Gemini 자동 분류를 껐어요. 키체인의 키도 지우려면:\n"
+              f"  security delete-generic-password -s {GEMINI_KEYCHAIN}")
+    else:
+        if not ai:
+            print("Gemini 자동 분류: 꺼짐 → `ai setup` (Claude가 분류할 때는 필요 없어요)")
+            return
+        print(f"Gemini 자동 분류: 모델 {ai.get('model', '?')} · 키 {'있음' if gemini_key() else '없음 → ai setup'}")
+        print(f"마지막 실행: {(ai.get('last_run') or '-').replace('T', ' ')}")
+        if ai.get("last_error"):
+            print(f"! 최근 오류: {ai['last_error']}")
+
+
+def agent_plist():
+    return os.path.join(LAUNCH_AGENTS, AGENT_LABEL + ".plist")
+
+
+def install_agent(lib, minutes=60, engine=None):
+    engine = engine or os.path.abspath(__file__)
+    data = {"Label": AGENT_LABEL,
+            "ProgramArguments": ["/usr/bin/python3", engine, "--home", lib.home, "auto", "--log", "--notify"],
+            "StartInterval": int(minutes) * 60, "RunAtLoad": True, "ProcessType": "Background",
+            "EnvironmentVariables": {"LANG": "en_US.UTF-8", "PYTHONIOENCODING": "utf-8",
+                                     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+            "StandardOutPath": os.path.join(lib.meta, "auto-launchd.log"),
+            "StandardErrorPath": os.path.join(lib.meta, "auto-launchd.log")}
+    os.makedirs(LAUNCH_AGENTS, exist_ok=True)
+    with open(agent_plist(), "wb") as f:
+        plistlib.dump(data, f)
+    if not os.environ.get("REFSORT_NO_LAUNCHCTL"):  # tests write the plist only
+        uid = os.getuid()
+        subprocess.run(["/bin/launchctl", "bootout", f"gui/{uid}/{AGENT_LABEL}"], capture_output=True)
+        r = subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{uid}", agent_plist()], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise AIError("자동 실행을 등록하지 못했어요: " + (r.stderr.strip() or f"코드 {r.returncode}"))
+    ai_save(lib, schedule_minutes=int(minutes))
+
+
+def cmd_schedule(lib, args):
+    uid = os.getuid()
+    if args.action == "install":
+        minutes = max(10, int(args.every or (lib.cfg.get("ai") or {}).get("schedule_minutes") or 60))
+        engine = os.path.join(APP_DIR, "scripts", "refsort.py")
+        try:
+            install_agent(lib, minutes, engine if os.path.exists(engine) else None)
+        except AIError as e:
+            die(str(e))
+        print(f"자동 실행 등록: {minutes}분마다 + 로그인할 때 (`{AGENT_LABEL}`)\n로그: {os.path.join(lib.meta, 'auto.log')}")
+    elif args.action == "remove":
+        if not os.environ.get("REFSORT_NO_LAUNCHCTL"):
+            subprocess.run(["/bin/launchctl", "bootout", f"gui/{uid}/{AGENT_LABEL}"], capture_output=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(agent_plist())
+        print("자동 실행을 껐어요.")
+    else:
+        loaded = (not os.environ.get("REFSORT_NO_LAUNCHCTL")
+                  and subprocess.run(["/bin/launchctl", "print", f"gui/{uid}/{AGENT_LABEL}"],
+                                     capture_output=True).returncode == 0)
+        if not os.path.exists(agent_plist()):
+            print("자동 실행: 꺼짐 → `schedule install` (Claude 예약 작업을 쓰면 필요 없어요)")
+            return
+        mins = (lib.cfg.get("ai") or {}).get("schedule_minutes", 60)
+        print(f"자동 실행: {mins}분마다 · {'실행 중' if loaded else '등록 파일만 있음(로그인하면 시작)'} · {agent_plist()}")
+        log = os.path.join(lib.meta, "auto.log")
+        if os.path.exists(log):
+            keep = ("===", "자동 정리 끝", "  ! ", "정리 완료")
+            tail = [ln.strip() for ln in open(log, encoding="utf-8", errors="replace").read().splitlines()
+                    if ln.startswith(keep)][-4:]
+            print("최근 기록:\n  " + "\n  ".join(tail))
+
+
+def install_app(src):
+    """Copy the engine to APP_DIR so the downloaded folder can go (launchd runs this copy)."""
+    if os.path.realpath(src) == os.path.realpath(APP_DIR):
+        return os.path.join(APP_DIR, "scripts", "refsort.py")
+    os.makedirs(APP_DIR, exist_ok=True)
+    for d in ("scripts", "templates"):
+        tmp, dst = os.path.join(APP_DIR, d + ".new"), os.path.join(APP_DIR, d)
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.copytree(os.path.join(src, d), tmp, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.build*"))
+        shutil.rmtree(dst, ignore_errors=True)
+        os.replace(tmp, dst)
+    for f in ("README.md", "LICENSE"):
+        if os.path.exists(os.path.join(src, f)):
+            shutil.copy2(os.path.join(src, f), os.path.join(APP_DIR, f))
+    return os.path.join(APP_DIR, "scripts", "refsort.py")
+
+
+def cmd_setup(args):
+    """Guided install for people without Claude: engine copy, library, Gemini key, hourly run, (Google Drive)."""
+    print("\n레퍼런스 자동 정리(ref-sorter) 설치 — Claude 없이 Gemini로 정리하는 방식이에요.\n"
+          "(PureRef 개발사와 관련 없는 비공식 도구예요.)")
+    engine = install_app(os.path.abspath(args.from_dir or SKILL_DIR))
+    print(f"\n[1/5] 프로그램 설치: {os.path.dirname(os.path.dirname(engine))}")
+    if os.path.exists(PUREREF_BIN):
+        print("[2/5] PureRef 확인 ✓")
+    else:
+        print("[2/5] ! PureRef가 아직 없어요. https://www.pureref.com 에서 받아 응용 프로그램 폴더에 넣어 주세요.\n"
+              "      (보드는 지금도 만들어지고, PureRef를 설치하면 바로 열 수 있어요)")
+    default = resolve_home(None)
+    home = os.path.abspath(os.path.expanduser(args.library or (default if args.yes else ask("\n[3/5] 레퍼런스 폴더", default))))
+    r = subprocess.run([sys.executable, engine, "--home", home, "init"], text=True, capture_output=True)
+    if r.returncode != 0:
+        die("라이브러리를 만들지 못했어요:\n" + (r.stderr or r.stdout))
+    print(f"[3/5] 레퍼런스 폴더 준비 ✓ {home}")
+    lib = Lib(home)
+    if not args.no_ai:
+        try:
+            ai_setup(lib, open_browser=not args.no_open, assume_yes=args.yes, header="[4/5] Gemini 연결")
+        except AIError as e:
+            die(str(e))
+    if args.no_schedule:
+        print("[5/5] 매시간 자동 정리: 건너뜀")
+    elif args.yes or ask_yes("\n[5/5] 매시간 자동으로 정리할까요?", True):
+        try:
+            install_agent(lib, 60, engine)
+            print("[5/5] 매시간 자동 정리 등록 ✓ (맥이 켜져 있으면 한 시간마다, 로그인할 때도 한 번)")
+        except AIError as e:
+            print("  ! " + str(e))
+    drives = [] if args.no_drive else [os.path.join(r, m) for r in glob.glob(os.path.expanduser("~/Library/CloudStorage/GoogleDrive-*"))
+                                       for m in ("My Drive", "내 드라이브") if os.path.isdir(os.path.join(r, m))]
+    if drives and not args.yes and ask_yes("\n구글 드라이브 폴더도 연결할까요? 휴대폰에서 올린 사진도 정리돼요", False):
+        inbox = os.path.join(drives[0], "레퍼런스 인박스")
+        os.makedirs(inbox, exist_ok=True)
+        if not any(s["name"] == "drive" for s in lib.cfg.get("sources", [])):
+            cmd_sources(lib, argparse.Namespace(action="add", name="drive", path=inbox, after="archive"))
+        if ask_yes("3일마다 전체 보드를 드라이브 '레퍼런스 백업' 폴더에 백업할까요?", True):
+            cmd_backup(lib, argparse.Namespace(action="setup", path=os.path.join(drives[0], "레퍼런스 백업"), every=3, keep=5))
+    inbox = lib.p(lib.cfg["inbox"])
+    print(f"\n✓ 설치 끝!\n  · 여기에 이미지를 넣으세요: {inbox}\n  · 정리된 보드: {lib.boards_dir()}/00_전체.pur (PureRef로 열기)\n"
+          f"  · 바로 정리: 터미널에서 python3 \"{engine}\" auto\n  · 지우기: README의 '제거' 참고")
+    if not args.no_open:
+        subprocess.run(["/usr/bin/open", inbox], capture_output=True)
 
 
 GUIDE_TEXT = """# 레퍼런스 라이브러리 사용법
@@ -2500,15 +3085,31 @@ def main():
                                                  choices=["status", "now", "setup", "off"])
     s.add_argument("path", nargs="?"); s.add_argument("--every", type=float, help="며칠마다 (기본 3)")
     s.add_argument("--keep", type=int, help="남길 백업 개수 (기본 5)")
+    s = sub.add_parser("autolabel", help="대기 항목을 Gemini로 분류해 반영 (Claude 없이)")
+    s.add_argument("--limit", type=int, default=40)
+    s = sub.add_parser("auto", help="가져오기 + Gemini 분류 (매시간 자동 실행이 부르는 명령)")
+    s.add_argument("--limit", type=int, default=40); s.add_argument("--log", action="store_true")
+    s.add_argument("--notify", action="store_true")
+    s = sub.add_parser("ai"); s.add_argument("action", nargs="?", default="status", choices=["status", "setup", "test", "off"])
+    s.add_argument("--no-open", action="store_true")
+    s = sub.add_parser("schedule"); s.add_argument("action", nargs="?", default="status", choices=["status", "install", "remove"])
+    s.add_argument("--every", type=int, help="몇 분마다 (기본 60)")
+    s = sub.add_parser("setup", help="Claude 없이 쓰는 설치 도우미")
+    s.add_argument("--from", dest="from_dir"); s.add_argument("--library"); s.add_argument("--yes", action="store_true")
+    for f in ("--no-ai", "--no-schedule", "--no-drive", "--no-open"):
+        s.add_argument(f, action="store_true")
     args = ap.parse_args()
     if args.cmd == "init":
         return cmd_init(args)
+    if args.cmd == "setup":
+        return cmd_setup(args)
     lib = Lib(resolve_home(args.home))
     {"where": cmd_where, "ingest": cmd_ingest, "pending": cmd_pending, "add": cmd_add, "apply": cmd_apply,
      "build": cmd_build, "board": cmd_board, "find": cmd_find, "relabel": cmd_relabel, "remove": cmd_remove,
      "status": cmd_status, "taxonomy": cmd_taxonomy, "sources": cmd_sources, "render": cmd_render,
      "discord": cmd_discord, "check": cmd_check, "reindex": cmd_reindex,
-     "subrename": cmd_subrename, "backup": cmd_backup}[args.cmd](lib, args)
+     "subrename": cmd_subrename, "backup": cmd_backup, "autolabel": cmd_autolabel, "auto": cmd_auto,
+     "ai": cmd_ai, "schedule": cmd_schedule}[args.cmd](lib, args)
 
 
 if __name__ == "__main__":

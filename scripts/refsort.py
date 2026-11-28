@@ -39,7 +39,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import purfile  # noqa: E402
 
-ENGINE_VERSION = "1.2.1"
+ENGINE_VERSION = "1.2.2"
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POINTER = os.environ.get("REFSORT_POINTER") or os.path.expanduser("~/.config/refsort/home")
@@ -2521,6 +2521,8 @@ def gemini_call(key, method, path, body=None, timeout=120):
             raise AIError("Gemini API 키가 올바르지 않거나 권한이 없어요 → `ai setup` 으로 다시 넣어 주세요", "key")
         if e.code == 404:
             raise AIError(f"Gemini 모델을 찾지 못했어요: {msg[:200]}", "model")
+        if e.code == 429 and re.search(r"limit:\s*0\b", msg):
+            raise AIError(f"이 모델은 무료로 쓸 수 없어요: {msg[:150]}", "model")
         if e.code == 429:  # per-minute limit (wait a bit) or the daily free quota (wait for tomorrow)
             delay, daily = 30.0, "per day" in msg.lower() or "perday" in msg.lower()
             for d in err.get("details") or []:
@@ -2534,8 +2536,11 @@ def gemini_call(key, method, path, body=None, timeout=120):
         raise AIError(f"Gemini에 연결하지 못했어요: {e}", "retry")
 
 
-def pick_gemini_model(key):
-    """The alias that tracks the latest Flash model when there is one, else the newest stable Flash model."""
+MODEL_SKIP_WORDS = ("image", "tts", "audio", "live", "embedding", "thinking", "8b", "exp", "learnlm", "nano", "omni",
+                    "transcribe", "robotics", "computer-use", "customtools")
+
+
+def list_gemini_models(key):
     names, token = [], None
     for _ in range(5):
         res = gemini_call(key, "GET", "/models?pageSize=1000" + (f"&pageToken={urllib.parse.quote(token)}" if token else ""))
@@ -2544,21 +2549,54 @@ def pick_gemini_model(key):
         token = res.get("nextPageToken")
         if not token:
             break
-    if "gemini-flash-latest" in names:
-        return "gemini-flash-latest"
-    bad = ("lite", "image", "tts", "audio", "live", "embedding", "thinking", "8b", "exp", "learnlm", "nano")
+    return names
 
-    def score(n):
-        m = re.match(r"gemini-(\d+(?:\.\d+)?)-flash(.*)$", n)
-        if not m or any(b in n for b in bad):
-            return None
-        return (0 if "preview" in m.group(2) else 1, float(m.group(1)), 1 if not m.group(2) else 0)
-    ranked = sorted((s, n) for n in names for s in [score(n)] if s)
-    if ranked:
-        return ranked[-1][1]
-    if any("flash" in n for n in names):
-        return next(n for n in names if "flash" in n)
-    raise AIError("쓸 수 있는 Gemini 모델을 찾지 못했어요", "model")
+
+def model_candidates(names):
+    """Flash models, best first: the latest-Flash alias, the newest stable Flash, previews — then the Lite ones."""
+    def ver(n):
+        m = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
+        return float(m.group(1)) if m else 0.0
+
+    def order(group):
+        return ([n for n in group if n.endswith("-latest")]
+                + sorted((n for n in group if not n.endswith("-latest") and "preview" not in n), key=ver, reverse=True)
+                + sorted((n for n in group if "preview" in n), key=ver, reverse=True))
+    flash = [n for n in names if "flash" in n and not any(w in n for w in MODEL_SKIP_WORDS)]
+    return order([n for n in flash if "lite" not in n]) + order([n for n in flash if "lite" in n])
+
+
+def skip_until(e):
+    hours = 24 * 30 if e.kind == "model" else 6  # gone for this account vs. busy for now
+    return (dt.datetime.now() + dt.timedelta(hours=hours)).replace(microsecond=0).isoformat()
+
+
+def mark_model_bad(lib, model, e):
+    skip = dict((lib.cfg.get("ai") or {}).get("model_skip") or {})
+    skip[model] = skip_until(e)
+    ai_save(lib, model_skip=skip)
+
+
+def choose_model(lib, key, exclude=()):
+    """The best Flash model that answers right now (one tiny request each, best first). Models that failed lately
+    are skipped for a while: gone for this account (404, no free quota) 30 days, overloaded or silent 6 hours."""
+    now = now_iso()
+    skip = {m: t for m, t in ((lib.cfg.get("ai") or {}).get("model_skip") or {}).items() if t > now}
+    for m in model_candidates(list_gemini_models(key)):
+        if m in skip or m in exclude:
+            continue
+        try:
+            gemini_call(key, "POST", f"/models/{m}:generateContent",
+                        {"contents": [{"role": "user", "parts": [{"text": "한 단어로 답해: 확인"}]}]}, timeout=25)
+        except AIError as e:
+            if e.kind in ("key", "daily"):
+                raise
+            skip[m] = skip_until(e)
+            continue
+        ai_save(lib, model=m, model_checked=now_iso(), model_skip=skip)
+        return m
+    ai_save(lib, model_skip=skip)
+    raise AIError("지금 응답하는 Gemini 모델이 없어요(구글 쪽 사용량이 많아요) — 다음 정리 때 다시 시도해요", "retry")
 
 
 def ai_taxonomy_text(lib):
@@ -2627,7 +2665,7 @@ def ai_label_item(lib, key, model, system, it):
             "contents": [{"role": "user", "parts": ai_item_parts(lib, it)}],
             "generationConfig": {"responseMimeType": "application/json", "responseSchema": ai_schema(lib),
                                  "temperature": 0.2}}
-    res = gemini_call(key, "POST", f"/models/{model}:generateContent", body)
+    res = gemini_call(key, "POST", f"/models/{model}:generateContent", body, timeout=60)
     cands = res.get("candidates") or []
     text = "".join(p.get("text", "") for p in ((cands[0].get("content") or {}).get("parts") or [] if cands else [])
                    if not p.get("thought"))
@@ -2701,29 +2739,42 @@ def run_autolabel(lib, limit=40):
                    f"(대기 {len(lib.pending['items'])}개)"], True, []
     notes, labels, stop, alerts, daily = [], [], False, [], False
     try:
-        model = ai.get("model") or pick_gemini_model(key)
+        model = ai.get("model")
+        day_ago = (dt.datetime.now() - dt.timedelta(days=1)).replace(microsecond=0).isoformat()
+        if not model or (ai.get("model_checked") or "") < day_ago:  # once a day: a better model may answer again
+            try:
+                model = choose_model(lib, key)
+            except AIError as e:
+                if not model or e.kind in ("key", "daily"):
+                    raise
     except AIError as e:
+        if e.kind == "daily":
+            until = next_quota_reset()
+            ai_save(lib, quota_until=until)
+            msg = f"오늘 Gemini 무료 한도를 다 썼어요. 대기 {len(lib.pending['items'])}개는 {until[5:16].replace('T', ' ')} 이후에 이어서 정리해요"
+            return 0, [msg], True, [("daily", msg)]
         ai_save(lib, last_error=f"{now_iso()} {e}")
         return 0, [str(e)], True, ([("key", str(e))] if e.kind == "key" else [])
     system, delay = ai_system_prompt(lib), float(ai.get("delay", 6))
     for n, it in enumerate(pend):
         if n:
             time.sleep(delay)  # free tier: about 10 requests a minute
-        for attempt in range(4):
+        switched = 0
+        for attempt in range(6):
             try:
                 labels.append(ai_label_item(lib, key, model, system, it))
                 break
             except AIError as e:
-                if e.kind == "model" and attempt == 0:
+                if e.kind in ("model", "retry") and switched < 2:  # gone, overloaded or silent: the next model
+                    mark_model_bad(lib, model, e)
                     try:
-                        model = pick_gemini_model(key)
-                        ai_save(lib, model=model)
+                        model = choose_model(lib, key, exclude={model})
+                        switched += 1
                         continue
                     except AIError as e2:
                         e = e2
-                if e.kind in ("quota", "retry") and attempt < 2:
-                    if e.kind == "quota":
-                        delay = max(delay * 1.5, 10)  # per-minute limit: slow down for the rest of this run
+                if e.kind == "quota" and attempt < 3:
+                    delay = max(delay * 1.5, 10)  # per-minute limit: slow down for the rest of this run
                     time.sleep(min(e.retry_after or 15 * (attempt + 1), 90))
                     continue
                 if e.kind == "blocked":
@@ -2841,9 +2892,8 @@ def ai_setup(lib, open_browser=True, assume_yes=False, header="[Gemini 연결]")
     key = gemini_key()
     if key and not (assume_yes or ask_yes("이미 저장된 Gemini API 키가 있어요. 그대로 쓸까요?", True)):
         key = None
-    model = None
     if key:
-        model = pick_gemini_model(key)
+        list_gemini_models(key)  # still valid?
     else:
         print("\n1) 브라우저에서 구글 계정으로 로그인한 뒤 'API 키 만들기(Create API key)'를 누르세요.\n"
               "2) 만들어진 키를 복사(Copy)해서 여기에 붙여 넣으세요.")
@@ -2856,17 +2906,27 @@ def ai_setup(lib, open_browser=True, assume_yes=False, header="[Gemini 연결]")
                 key = ""
             if not (key and key.isascii() and re.fullmatch(r"\S{20,}", key)):  # AIza…·AQ.… — the API decides
                 print("  키 모양이 아니에요. 복사한 키 전체를 다시 붙여 넣어 주세요.")
+                key = None
                 continue
             try:
-                model = pick_gemini_model(key)
+                list_gemini_models(key)
                 break
             except AIError as e:
                 print("  " + str(e))
-        if not model:
+                key = None
+        if not key:
             die("Gemini 연결을 끝내지 못했어요. 나중에 `refsort.py ai setup` 으로 다시 할 수 있어요.")
         store_gemini_key(key)
-    ai_save(lib, provider="gemini", model=model)
-    print(f"  ✓ Gemini 연결됨 · 모델 {model} · 키는 맥 키체인({GEMINI_KEYCHAIN})에 저장")
+    ai_save(lib, provider="gemini")
+    print("  모델 고르는 중… (응답하는 모델을 좋은 것부터 하나씩 확인해요)")
+    try:
+        model = choose_model(lib, key)
+        print(f"  ✓ Gemini 연결됨 · 모델 {model} · 키는 맥 키체인({GEMINI_KEYCHAIN})에 저장")
+    except AIError as e:
+        if e.kind == "key":
+            die(str(e))
+        model = None
+        print(f"  ✓ 키 저장됨 · {e}")
     return model
 
 
@@ -2880,9 +2940,17 @@ def cmd_ai(lib, args):
     elif args.action == "test":
         key = gemini_key() or die("Gemini API 키가 없어요 → `ai setup`")
         try:
-            model = ai.get("model") or pick_gemini_model(key)
-            res = gemini_call(key, "POST", f"/models/{model}:generateContent",
-                              {"contents": [{"role": "user", "parts": [{"text": "한 단어로 답해: 확인"}]}]})
+            model = ai.get("model") or choose_model(lib, key)
+            try:
+                res = gemini_call(key, "POST", f"/models/{model}:generateContent",
+                                  {"contents": [{"role": "user", "parts": [{"text": "한 단어로 답해: 확인"}]}]}, timeout=30)
+            except AIError as e:
+                if e.kind not in ("model", "retry"):
+                    raise
+                print(f"  {model}: {e} → 다른 모델을 찾아요")
+                mark_model_bad(lib, model, e)
+                model = choose_model(lib, key, exclude={model})
+                res = {"candidates": [1]}
         except AIError as e:
             die(str(e))
         print(f"✓ Gemini 응답 정상 · 모델 {model}" + (" (빈 응답)" if not res.get("candidates") else ""))
@@ -2900,6 +2968,9 @@ def cmd_ai(lib, args):
             return
         print(f"Gemini 자동 분류: 모델 {ai.get('model', '?')} · 키 {'있음' if gemini_key() else '없음 → ai setup'}")
         print(f"마지막 실행: {(ai.get('last_run') or '-').replace('T', ' ')}")
+        resting = {m: t for m, t in (ai.get("model_skip") or {}).items() if t > now_iso()}
+        if resting:
+            print("잠시 쉬는 모델(응답 없음·사용 불가): " + ", ".join(f"{m}({t[5:16].replace('T', ' ')}까지)" for m, t in sorted(resting.items())))
         if ai.get("last_error"):
             print(f"! 최근 오류: {ai['last_error']}")
 
@@ -2955,7 +3026,7 @@ def ai_compare(lib, limit=8):
         die("비교할 레퍼런스가 없어요(Claude가 분류한 이미지가 필요해요).")
     sample = random.Random(len(pool)).sample(pool, min(limit, len(pool)))
     try:
-        model = ai.get("model") or pick_gemini_model(key)
+        model = ai.get("model") or choose_model(lib, key)
     except AIError as e:
         die(str(e))
     system, delay = ai_system_prompt(lib), float(ai.get("delay", 6))

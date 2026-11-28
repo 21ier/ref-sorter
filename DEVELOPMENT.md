@@ -65,7 +65,12 @@ pending.json, seen.json, discord_state.json, display_info.json, previews/, stagi
 - `run_autolabel`: 대기 항목마다 generateContent 한 번 — systemInstruction = AI_RULES + 분류 목록(쓰는 중·권장) + 사용자 분류지침.md 전문,
   user parts = 항목 설명(이름·출처·힌트·OCR 600자·색) + 미리보기 inlineData. `responseSchema`(category enum = 분류 id)로 JSON 강제.
   confidence < 0.6 이면 `확인필요`. 요청 사이 `ai.delay`(기본 6초, 무료 등급 분당 한도).
-  오류: 404 → 모델 다시 고름(`gemini-flash-latest` 우선, 없으면 가장 새 안정 Flash) · 분당 한도 429/5xx/연결 → 기다렸다 2번 더
+  모델: `choose_model` 이 후보(Flash: `-latest` 별칭 → 가장 새 안정판 → 프리뷰, 그다음 Lite)에 짧은 요청을 하나씩 보내
+  지금 응답하는 첫 모델을 쓴다. 실패한 모델은 `ai.model_skip` 에 쉬게 함(404·무료 한도 0 은 30일, 503·시간 초과는 6시간).
+  하루에 한 번(`ai.model_checked`) 다시 골라 더 좋은 모델이 돌아왔으면 바꾼다. 분류 중 모델이 사라지거나(404) 바쁘거나(503)
+  응답이 없으면(60초) 그 모델을 쉬게 하고 다음 모델로 이어 간다(한 항목에 최대 2번). 2026-11 실제로: 2.5 모델은 새 사용자에게 404,
+  최신 3.5~3.8·flash-latest 는 수요가 몰려 503·무응답, 3-flash-preview·flash-lite 계열은 응답.
+  오류: 분당 한도 429 → 기다렸다 다시(간격 늘림) ·
   (분당 한도면 남은 요청 간격을 1.5배·최소 10초로) · 하루 한도 429(QuotaFailure 의 quotaId 에 PerDay, 또는 메시지에 per day)
   → 다시 시도하지 않고 멈춘 뒤 `ai.quota_until`(태평양 시간 자정+5분을 현지 시각으로)까지 API 를 부르지 않음 ·
   응답 거부(SAFETY)·읽을 수 없는 답 → `ai_fallback_label`(기타·확인필요) · 키 오류 → 멈추고 `ai.last_error` 기록(다음 실행에서 다시).

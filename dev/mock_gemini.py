@@ -51,6 +51,11 @@ class H(http.server.BaseHTTPRequestHandler):
         if "models/" + m.group(1) not in [x["name"] for x in MODELS]:
             log(f"404 model={m.group(1)}")
             return self._send(404, {"error": {"code": 404, "message": f"models/{m.group(1)} is not found"}})
+        busy = os.path.join(ROOT, "busy")  # model names, one per line → 503 "high demand" for those
+        if os.path.exists(busy) and m.group(1) in open(busy).read().split():
+            log(f"503 busy model={m.group(1)}")
+            return self._send(503, {"error": {"code": 503, "status": "UNAVAILABLE",
+                                              "message": "This model is currently experiencing high demand."}})
         body = json.loads(raw)
         daily = os.path.join(ROOT, "daily_after")  # contains N: after N answers every call is "daily quota used up"
         if os.path.exists(daily) and STATE["ok"] >= int(open(daily).read().strip() or 0):

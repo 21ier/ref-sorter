@@ -61,6 +61,9 @@ pending.json, seen.json, discord_state.json, display_info.json, previews/, stagi
   catalog·config·seen·discord_state·분류지침을 `분류정보_<날짜>.zip` 으로 — 보드와 같은 개수만 남김(`meta_files`, NFC 정렬).
   `backup restore` 는 빈 라이브러리에만: zip 의 catalog·상태·분류지침을 넣고, 설정은 sources·ai·state 빼고 되돌리고, 원본을 catalog 경로로
   복사(있는 파일은 그대로) → `reindex`(중복 검사 서명) → `build_all`. 시험: 가짜 드라이브에 백업 → 새 라이브러리에 restore → catalog·md5 비교.
+- 연속 실패 알림(1.7.0): `auto` 가 끝날 때 `run_health` — 이번 실행이 멈췄거나(예외, 로그에 Traceback, 종료 코드 1) Gemini 오류
+  (`ai.last_error` 가 이번 실행 시각 이후)나 백업 실패를 남겼으면 `state.auto_fail_streak` +1, 아니면 지움. 하루 한도로 멈춘 건 셈하지 않는다.
+  3번 연속이면 `alert_once("streak")`(하루 한 번). `check` 에 연속 실패 경고. 시험: 가짜 Gemini 의 `busy` 로 모든 모델 503.
 - 막아 둔 것: 백업 폴더가 소스 폴더·라이브러리와 겹치면 `backup setup` 거부, 소스가 백업 폴더와 겹치거나 드라이브 전체면 `sources add` 거부.
 
 ### 구글 드라이브 폴더의 특성

@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "ref-sorter",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "PureRef 보드용 비공식 레퍼런스 정리 도구(PureRef 개발사와 무관). 디자인·아이디어 레퍼런스를 Claude가 직접 보고 분류해 .pur 보드로 정리하는 macOS용 시스템. 맥 인박스 폴더·구글 드라이브·Discord에서 모아 매시간 정리하고, 전체 보드를 구글 드라이브에 백업한다.",
   "author": {
     "name": "21ier",

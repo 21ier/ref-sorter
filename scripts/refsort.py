@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -40,7 +41,7 @@ import zipfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import purfile  # noqa: E402
 
-ENGINE_VERSION = "1.6.0"
+ENGINE_VERSION = "1.7.0"
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POINTER = os.environ.get("REFSORT_POINTER") or os.path.expanduser("~/.config/refsort/home")
@@ -2590,6 +2591,11 @@ def cmd_check(lib, args):
             warn.append("Gemini API 키가 키체인에 없어요 → `ai setup`")
         if ai.get("last_error"):
             warn.append(f"최근 자동 분류 오류: {ai['last_error']}")
+    streak = (lib.cfg.get("state") or {}).get("auto_fail_streak")
+    if streak:
+        st = lib.cfg["state"]
+        warn.append(f"자동 정리가 {streak}번 연속 실패 중(처음 {str(st.get('auto_fail_since', ''))[:16].replace('T', ' ')}): "
+                    f"{st.get('auto_fail_last', '')[:150]}")
         if claude_turn(lib):
             ok.append(f"오늘 Gemini 무료 한도를 다 써서 {ai['quota_until'][5:16].replace('T', ' ')}까지 Claude가 이어서 정리 "
                       "(Claude 앱이 켜져 있을 때 매시간)")
@@ -3127,26 +3133,75 @@ def cmd_auto(lib, args):
         if os.path.exists(log) and os.path.getsize(log) > 1_000_000:
             os.replace(log, log + ".1")
         sys.stdout = sys.stderr = open(log, "a", encoding="utf-8", buffering=1)
-    print(f"\n=== {now_iso().replace('T', ' ')} 자동 정리")
-    cmd_ingest(lib, argparse.Namespace(json=False))
-    total, notes, alerts = 0, [], []
-    for _ in range(5):  # 40 at a time, at most 200 per run
-        if not lib.pending["items"]:
-            break
-        filed, more, stop, more_alerts = run_autolabel(lib, args.limit)
-        total += filed
-        notes += more
-        alerts += more_alerts
-        if stop or not filed:
-            break
-    for n in notes:
-        print("  ! " + n)
-    print(f"자동 정리 끝: {total}개 정리 · 대기 {len(lib.pending['items'])}개")
-    if args.notify and total:
-        notify("레퍼런스 정리", f"새 레퍼런스 {total}개를 보드에 정리했어요.")
-    if args.notify:
-        for kind, message in alerts:
-            alert_once(lib, kind, message)
+    start = now_iso()
+    print(f"\n=== {start.replace('T', ' ')} 자동 정리")
+    problem = None
+    try:
+        cmd_ingest(lib, argparse.Namespace(json=False))
+        total, notes, alerts = 0, [], []
+        for _ in range(5):  # 40 at a time, at most 200 per run
+            if not lib.pending["items"]:
+                break
+            filed, more, stop, more_alerts = run_autolabel(lib, args.limit)
+            total += filed
+            notes += more
+            alerts += more_alerts
+            if stop or not filed:
+                break
+        for n in notes:
+            print("  ! " + n)
+        print(f"자동 정리 끝: {total}개 정리 · 대기 {len(lib.pending['items'])}개")
+        if args.notify and total:
+            notify("레퍼런스 정리", f"새 레퍼런스 {total}개를 보드에 정리했어요.")
+        if args.notify:
+            for kind, message in alerts:
+                alert_once(lib, kind, message)
+    except Exception as e:  # keep the trace in the log, and count it below
+        traceback.print_exc()
+        problem = f"오류로 멈췄어요({type(e).__name__}: {e})"
+    if problem is None:  # errors this run left behind (the daily free quota is not one: that is expected)
+        ai_err = (lib.cfg.get("ai") or {}).get("last_error") or ""
+        bk_err = (lib.cfg.get("state") or {}).get("last_backup_error") or ""
+        if ai_err[:19] >= start[:19]:
+            problem = "Gemini: " + ai_err[20:]
+        elif bk_err[:19] >= start[:19]:
+            problem = "백업: " + bk_err[20:]
+    try:
+        run_health(lib, problem, args.notify)
+    except Exception:
+        traceback.print_exc()
+    if problem and problem.startswith("오류로"):
+        sys.exit(1)
+
+
+FAIL_ALERT_AFTER = 3  # hourly runs in a row that went wrong before a notification (then at most once a day)
+
+
+def state_save(lib, **fields):
+    """Like ai_save, for the run state (re-read under the lock: another run may have changed the config)."""
+    with lib.locked():
+        cur = load_json(lib.cfg_path)
+        cur.setdefault("state", {}).update(fields)
+        for k in [k for k, v in cur["state"].items() if v is None]:
+            del cur["state"][k]
+        save_json(lib.cfg_path, cur)
+        lib.cfg = cur
+
+
+def run_health(lib, problem, notify_on):
+    """Count hourly runs in a row that went wrong (a crash, a Gemini error, a failed backup) and say so after a few:
+    otherwise a broken run only shows in the log and nobody notices for days."""
+    st = lib.cfg.get("state") or {}
+    if not problem:
+        if st.get("auto_fail_streak"):
+            print(f"  · 연속 실패 {st['auto_fail_streak']}번 끝 — 다시 정상이에요")
+            state_save(lib, auto_fail_streak=None, auto_fail_since=None, auto_fail_last=None)
+        return
+    n = int(st.get("auto_fail_streak") or 0) + 1
+    state_save(lib, auto_fail_streak=n, auto_fail_since=st.get("auto_fail_since") or now_iso(), auto_fail_last=problem[:300])
+    print(f"  ! 자동 정리 {n}번 연속 문제: {problem[:200]}")
+    if notify_on and n >= FAIL_ALERT_AFTER:
+        alert_once(lib, "streak", f"자동 정리가 {n}번 연속 제대로 되지 않았어요: {problem[:70]} — check 로 확인해 주세요")
 
 
 def ask(prompt, default=""):

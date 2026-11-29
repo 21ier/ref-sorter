@@ -176,6 +176,17 @@ Claude를 쓴다면 "Gemini가 정리한 거 봐줘"라고 해도 돼요.
 </details>
 
 <details>
+<summary><b>"자동 정리가 N번 연속 제대로 되지 않았어요" 알림이 왔어요</b></summary>
+
+한 시간마다 하는 정리가 세 번 이상 연달아 실패했다는 뜻이에요(구글 쪽 문제, 인터넷 끊김, 구글 드라이브 로그아웃 등). 터미널에 아래 한 줄을 붙여 넣고 `!` 로 시작하는 줄을 확인하세요. 원인이 사라지면 다음 정리 때 저절로 정상으로 돌아와요.
+
+```bash
+python3 ~/Library/Application\ Support/ref-sorter/scripts/refsort.py check
+```
+
+</details>
+
+<details>
 <summary><b>알림이 안 와요</b></summary>
 
 **시스템 설정 → 알림 → 스크립트 편집기**에서 알림을 허용하세요. 정리 자체는 알림과 상관없이 돼요.

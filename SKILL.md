@@ -114,7 +114,10 @@ $RS where                                           # Bash 호출마다 RS 줄�
   (`00_전체_YYYY-MM-DD.pur`)로 저장하고, 보관 개수를 넘는 오래된 백업을 지운다(드라이브 휴지통에 30일). 이 이름 형식이 아닌 파일은 건드리지 않는다.
 - `$RS backup` 상태 · `$RS backup now` 지금 백업 · `$RS backup setup …` 바꾸기 · `$RS backup off` 끄기
 - `ingest` 출력의 `백업 완료: …` 줄은 보고에 한 줄로 넣고, `! 백업 실패` 는 경고로 보고한다(다음 정리 때 다시 시도).
-- 백업은 보드만이다. 원본 파일(`라이브러리/`)과 분류 정보(`.refsort/catalog.json`)는 맥에만 있다.
+- 원본과 분류 정보도 함께 백업한다(1.6.0~, 기본): 원본은 `원본/<id><확장자>` 에 한 번씩(이름 바꾸기·이동해도 다시 복사 안 함,
+  절대 지우지 않음), 분류 정보(catalog·설정·분류지침)는 `분류정보_YYYY-MM-DD.zip`(보드처럼 보관 개수만큼). 보드만: `backup setup … --boards-only`.
+- 되살리기(맥 고장·새 맥): 새 폴더에 `$RS --home <새 폴더> init` → `$RS --home <새 폴더> backup restore "<백업 폴더>" [--date YYYY-MM-DD]`.
+  빈 라이브러리에만 되살리고 있는 파일은 덮어쓰지 않는다. 소스 폴더·Gemini·Discord 토큰은 다시 연결한다.
 
 ## 자동 정리 담당 (Claude / Gemini)
 

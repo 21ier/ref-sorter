@@ -35,11 +35,12 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import purfile  # noqa: E402
 
-ENGINE_VERSION = "1.5.0"
+ENGINE_VERSION = "1.6.0"
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POINTER = os.environ.get("REFSORT_POINTER") or os.path.expanduser("~/.config/refsort/home")
@@ -1917,8 +1918,79 @@ def backup_due(lib, now=None):
     return (now or dt.datetime.now()) - last >= dt.timedelta(days=float(b["every_days"]), minutes=-30)
 
 
+BACKUP_ORIGINALS = "원본"  # <backup>/원본/<id><ext>: every original once, by id (renames don't copy again), never deleted
+BACKUP_META = "분류정보"  # <backup>/분류정보_YYYY-MM-DD.zip: catalog, settings, 분류지침 — rotated like the boards
+META_FILES = ("catalog.json", "config.json", "seen.json", "discord_state.json")
+
+
+def copy_atomic(src, dst):
+    """Copy under a hidden name, then rename: a sync (Google Drive) never picks up a half-written file."""
+    part = os.path.join(os.path.dirname(dst), f".{os.path.basename(dst)}.part")
+    try:
+        shutil.copyfile(src, part)
+        os.replace(part, dst)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(part)
+        raise
+
+
+def backup_originals(lib, dest):
+    """Copy each reference's original into <backup>/원본/ once. Returns (copied, total, missing titles).
+    Only sizes are read there, so online-only files of a Drive folder are never downloaded."""
+    odir = os.path.join(dest, BACKUP_ORIGINALS)
+    os.makedirs(odir, exist_ok=True)
+    have = {}
+    for n in os.listdir(odir):
+        if not n.startswith("."):
+            with contextlib.suppress(OSError):
+                have[nfc(n)] = os.path.getsize(os.path.join(odir, n))
+    copied, missing = 0, []
+    items = list(lib.catalog["items"].values())
+    for it in items:
+        src = lib.p(it.get("file", ""))
+        name = it["id"] + os.path.splitext(src)[1].lower()
+        try:
+            size = os.path.getsize(src)
+        except OSError:
+            missing.append(it.get("title") or it["id"])
+            continue
+        if have.get(name) != size:  # new, or the original changed
+            copy_atomic(src, os.path.join(odir, name))
+            copied += 1
+    return copied, len(items), missing
+
+
+def backup_meta(lib, dest):
+    """Zip the classification data (catalog, settings, 분류지침) into <backup>/분류정보_<date>.zip."""
+    name = f"{BACKUP_META}_{dt.date.today().isoformat()}.zip"
+    work = tempfile.mkdtemp(prefix="meta-", dir=lib.meta)
+    try:
+        local = os.path.join(work, name)
+        with zipfile.ZipFile(local, "w", zipfile.ZIP_DEFLATED) as z:
+            for f in META_FILES:
+                if os.path.exists(os.path.join(lib.meta, f)):
+                    z.write(os.path.join(lib.meta, f), f)
+            if os.path.exists(lib.guide_path()):
+                z.write(lib.guide_path(), GUIDE_NAME)
+        copy_atomic(local, os.path.join(dest, name))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return name
+
+
+def meta_files(dest):
+    pat = re.compile(re.escape(BACKUP_META) + r"_\d{4}-\d{2}-\d{2}\.zip")
+    try:
+        names = os.listdir(dest)
+    except OSError:
+        return []
+    return [n for _, n in sorted((nfc(n), n) for n in names if pat.fullmatch(nfc(n)))]  # Drive may hand back NFD
+
+
 def run_backup(lib):
-    """Write the master board, images embedded, into the backup folder. Returns (path, count, bytes, removed)."""
+    """Write the master board, images embedded, into the backup folder — plus the originals and the
+    classification data unless `backup.originals` is false. Returns (path, count, bytes, removed, extra)."""
     b = backup_cfg(lib)
     if not b:
         raise RuntimeError("백업 폴더가 설정되지 않았어요 → `backup setup <폴더>`")
@@ -1942,8 +2014,13 @@ def run_backup(lib):
             raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    extra = None
+    if b.get("originals", True):
+        copied, total, missing = backup_originals(lib, dest)
+        extra = {"copied": copied, "total": total, "missing": missing, "meta": backup_meta(lib, dest)}
+    keep = max(1, int(b["keep"]))
     removed = []
-    for old in backup_files(lib, dest)[:-max(1, int(b["keep"]))]:
+    for old in backup_files(lib, dest)[:-keep] + meta_files(dest)[:-keep]:  # 원본/ is never pruned
         with contextlib.suppress(OSError):
             os.remove(os.path.join(dest, old))  # Google Drive keeps deleted files in its trash for 30 days
             removed.append(old)
@@ -1951,13 +2028,17 @@ def run_backup(lib):
     st.update(last_backup=now_iso(), last_backup_file=name)
     st.pop("last_backup_error", None)
     lib.save_cfg()
-    return final, count, os.path.getsize(final), removed
+    return final, count, os.path.getsize(final), removed, extra
 
 
-def backup_line(path, count, size, removed):
-    return (f"백업 완료: 전체 보드 {count}개, 이미지 포함 {size / 1e6:.1f}MB → "
-            f"{os.path.basename(os.path.dirname(path))}/{os.path.basename(path)}"
-            + (f" · 오래된 백업 {len(removed)}개 지움" if removed else ""))
+def backup_line(path, count, size, removed, extra=None):
+    line = (f"백업 완료: 전체 보드 {count}개, 이미지 포함 {size / 1e6:.1f}MB → "
+            f"{os.path.basename(os.path.dirname(path))}/{os.path.basename(path)}")
+    if extra:
+        line += (f" · 원본 {extra['total'] - len(extra['missing'])}개 보관(새로 {extra['copied']}개) · {extra['meta']}"
+                 + (f" · ! 원본이 없어 못 넣은 것 {len(extra['missing'])}개: {', '.join(extra['missing'][:3])}"
+                    if extra["missing"] else ""))
+    return line + (f" · 오래된 백업 {len(removed)}개 지움" if removed else "")
 
 
 def maybe_backup(lib):
@@ -1991,11 +2072,16 @@ def cmd_backup(lib, args):
             if not os.path.isdir(os.path.dirname(dest)):
                 die(f"상위 폴더가 없어요: {os.path.dirname(dest)}")
             os.makedirs(dest)
+        originals = not getattr(args, "boards_only", False)
         with lib.locked():
-            lib.cfg["backup"] = {"path": dest, "every_days": every, "keep": keep}
+            lib.cfg["backup"] = {"path": dest, "every_days": every, "keep": keep, "originals": originals}
             lib.save_cfg()
-        print(f"자동 백업 설정: {dest}\n  {every:g}일마다(매시간 정리 때 확인) · 최근 {keep}개 보관")
+        print(f"자동 백업 설정: {dest}\n  {every:g}일마다(매시간 정리 때 확인) · 최근 {keep}개 보관"
+              + ("\n  원본은 원본/ 폴더에 한 번씩(지우지 않음), 분류 정보는 분류정보_날짜.zip 으로 함께 백업해요"
+                 if originals else "\n  보드 파일만 백업해요(원본·분류 정보 빼기: --boards-only)"))
         return
+    if args.action == "restore":
+        return cmd_backup_restore(lib, args)
     if args.action == "off":
         with lib.locked():
             lib.cfg.pop("backup", None)
@@ -2026,11 +2112,83 @@ def cmd_backup(lib, args):
         print("마지막 백업: 없음 · 다음: 다음 정리 때")
     if st.get("last_backup_error"):
         print(f"! 마지막 실패: {st['last_backup_error']}")
+    if b.get("originals", True):
+        odir = os.path.join(dest, BACKUP_ORIGINALS)
+        n = len([x for x in os.listdir(odir) if not x.startswith(".")]) if os.path.isdir(odir) else 0
+        print(f"원본: {BACKUP_ORIGINALS}/ 에 {n}개(지우지 않음) · 분류 정보: " + (", ".join(meta_files(dest)) or "아직 없음"))
+    else:
+        print("원본·분류 정보: 백업 안 함(--boards-only) → 다시 넣으려면 `backup setup <폴더>`")
     for f in backup_files(lib, dest):
         try:
             print(f"  {f}  {os.path.getsize(os.path.join(dest, f)) / 1e6:.1f}MB")
         except OSError:
             print(f"  {f}")
+
+
+def cmd_backup_restore(lib, args):
+    """Bring a library back from a backup folder: 분류정보_<date>.zip (catalog, settings, 분류지침) + 원본/.
+    Only into an empty library (a fresh `init`), and nothing that exists is overwritten."""
+    src = os.path.abspath(os.path.expanduser(args.path or (backup_cfg(lib) or {}).get("path") or ""))
+    zips = [z for z in meta_files(src) if not args.date or args.date in z]
+    if not zips:
+        die(f"분류 정보 백업({BACKUP_META}_날짜.zip)이 없어요: {src}")
+    if lib.catalog["items"] or lib.pending["items"]:
+        die("이 라이브러리에는 이미 레퍼런스가 있어요. 되살리기는 새 빈 라이브러리에서만 해요:\n"
+            "  refsort.py --home <새 폴더> init  →  refsort.py --home <새 폴더> backup restore <백업 폴더>")
+    zpath = os.path.join(src, zips[-1])
+    with lib.locked():
+        with zipfile.ZipFile(zpath) as z:
+            names = set(z.namelist())
+            if "catalog.json" not in names:
+                die(f"{zips[-1]} 안에 catalog.json 이 없어요")
+            catalog = json.loads(z.read("catalog.json"))
+            old = json.loads(z.read("config.json")) if "config.json" in names else {}
+            for f in ("seen.json", "discord_state.json"):
+                if f in names:
+                    with open(os.path.join(lib.meta, f), "wb") as out:
+                        out.write(z.read(f))
+            if GUIDE_NAME in names:
+                g = lib.guide_path()
+                if os.path.exists(g):
+                    shutil.copy2(g, os.path.join(lib.meta, GUIDE_NAME.replace(".md", "-이전.md")))
+                with open(g, "wb") as out:
+                    out.write(z.read(GUIDE_NAME))
+        # categories, board options, Discord channels and the backup setting come back; sources (absolute paths
+        # of the old Mac), Gemini and the run state stay as this library has them
+        for k, v in old.items():
+            if k not in ("sources", "ai", "state"):
+                lib.cfg[k] = v
+        lib.save_cfg()
+        for d in (lib.cfg["inbox"], lib.cfg["boards"], os.path.join(lib.cfg["boards"], "모음")):
+            os.makedirs(lib.p(d), exist_ok=True)
+        for c in lib.cats():
+            os.makedirs(lib.p(lib.cfg["library"], c["folder"]), exist_ok=True)
+        copied, missing = 0, []
+        odir = os.path.join(src, BACKUP_ORIGINALS)
+        for it in catalog.get("items", {}).values():
+            dst = lib.p(it["file"])
+            if os.path.exists(dst):
+                continue
+            orig = os.path.join(odir, it["id"] + os.path.splitext(dst)[1].lower())
+            if not os.path.exists(orig):
+                missing.append(it.get("title") or it["id"])
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            copy_atomic(orig, dst)  # a Drive online-only file is downloaded here
+            copied += 1
+        lib.catalog = catalog
+        lib.save()
+    print(f"되살림: {zips[-1]} · 레퍼런스 {len(catalog.get('items', {}))}개 · 원본 {copied}개 복사")
+    if missing:
+        print(f"  ! 백업에 원본이 없는 것 {len(missing)}개(목록에는 남김): {', '.join(missing[:5])}")
+    if old.get("sources"):
+        extra = [s["name"] for s in old["sources"] if s.get("name") != "mac"]
+        if extra:
+            print(f"  · 예전 소스 폴더({', '.join(extra)})는 다시 연결해 주세요 → `sources add`")
+    if (old.get("ai") or {}).get("provider") == "gemini":
+        print("  · Gemini 자동 정리를 쓰던 라이브러리예요 → `ai setup` → `schedule install`")
+    cmd_reindex(lib, argparse.Namespace(force=False, colors=False))  # duplicate-check signatures
+    build_all(lib)
 
 
 def cmd_render(lib, args):
@@ -3330,7 +3488,7 @@ def cmd_setup(args):
         if not any(s["name"] == "drive" for s in lib.cfg.get("sources", [])):
             cmd_sources(lib, argparse.Namespace(action="add", name="drive", path=inbox, after="archive"))
         if ask_yes("3일마다 전체 보드를 드라이브 '레퍼런스 백업' 폴더에 백업할까요?", True):
-            cmd_backup(lib, argparse.Namespace(action="setup", path=os.path.join(drives[0], "레퍼런스 백업"), every=3, keep=5))
+            cmd_backup(lib, argparse.Namespace(action="setup", path=os.path.join(drives[0], "레퍼런스 백업"), every=3, keep=5, boards_only=False))
     inbox = lib.p(lib.cfg["inbox"])
     print(f"\n✓ 설치 끝!\n  · 여기에 이미지를 넣으세요: {inbox}\n  · 정리된 보드: {lib.boards_dir()}/00_전체.pur (PureRef로 열기)\n"
           f"  · 한 시간마다 알아서 정리하고 알림으로 알려 줘요. 바로 정리: python3 \"{engine}\" auto\n"
@@ -3403,7 +3561,8 @@ GUIDE_TEXT = """# 레퍼런스 라이브러리 사용법
 - 백업을 켜 두면 며칠마다(기본 3일) 전체 보드를 **이미지까지 넣은 파일 하나**(`00_전체_날짜.pur`)로
   백업 폴더(예: 구글 드라이브 `PureRef Backup`)에 저장해요. 다른 컴퓨터의 PureRef에서도 그대로 열려요.
 - 최근 몇 개(기본 5개)만 남기고 오래된 백업은 지워요(구글 드라이브에서는 휴지통에 30일 보관).
-- 바로 백업하려면 “지금 백업해줘”. 원본 파일과 분류 정보는 맥의 이 폴더에만 있어요.
+- 원본 파일은 백업 폴더의 `원본/` 에 한 번씩 넣고(지우지 않아요), 분류 정보는 `분류정보_날짜.zip` 으로 함께 백업해요.
+- 바로 백업하려면 “지금 백업해줘”. 맥이 고장 나면 “백업에서 되살려줘”.
 
 ## 점검
 - “레퍼런스 시스템 점검해줘” → 원본 누락, 분류 대기, Discord 연결, 백업 상태 등을 확인해요.
@@ -3450,7 +3609,9 @@ GUIDE_TEXT_GEMINI = """# 레퍼런스 라이브러리 사용법 (Claude 없이 �
 ## 백업
 - 설치할 때 백업을 켰다면 3일마다 전체 보드를 **이미지까지 넣은 파일 하나**로 구글 드라이브 백업 폴더에 저장해요.
   다른 컴퓨터의 PureRef에서도 그대로 열려요. 최근 5개만 남겨요.
-- 바로 백업: `python3 "{engine}" backup now` · 원본 파일과 분류 정보는 맥의 이 폴더에만 있어요.
+- 원본 파일은 백업 폴더의 `원본/` 에 한 번씩 넣고(지우지 않아요), 분류 정보는 `분류정보_날짜.zip` 으로 함께 백업해요.
+- 바로 백업: `python3 "{engine}" backup now`
+- 맥이 고장 나면 새 맥에서 설치한 뒤: `python3 "{engine}" backup restore "<백업 폴더>"`
 
 ## 점검
 - 정리가 안 되면: `python3 "{engine}" check` — `!` 로 시작하는 줄이 원인이에요.
@@ -3497,9 +3658,11 @@ def main():
     s = sub.add_parser("render"); s.add_argument("board", nargs="?"); s.add_argument("--width", default=2400)
     s.add_argument("--out")
     s = sub.add_parser("backup"); s.add_argument("action", nargs="?", default="status",
-                                                 choices=["status", "now", "setup", "off"])
+                                                 choices=["status", "now", "setup", "off", "restore"])
     s.add_argument("path", nargs="?"); s.add_argument("--every", type=float, help="며칠마다 (기본 3)")
     s.add_argument("--keep", type=int, help="남길 백업 개수 (기본 5)")
+    s.add_argument("--boards-only", action="store_true", help="보드 파일만 백업(원본·분류 정보 빼기)")
+    s.add_argument("--date", help="restore: 이 날짜(YYYY-MM-DD)의 분류 정보로")
     s = sub.add_parser("autolabel", help="대기 항목을 Gemini로 분류해 반영 (Claude 없이)")
     s.add_argument("--limit", type=int, default=40)
     s = sub.add_parser("auto", help="가져오기 + Gemini 분류 (매시간 자동 실행이 부르는 명령)")

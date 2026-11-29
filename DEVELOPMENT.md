@@ -56,6 +56,11 @@ pending.json, seen.json, discord_state.json, display_info.json, previews/, stagi
 - 만들기: `build_board(embed=True)` 로 `.refsort/backup-*/` 에 먼저 쓰고 → 백업 폴더에 `.<이름>.part` 로 복사 → `os.replace`.
 - 정리: `backup_files` 가 `<master>_YYYY-MM-DD.pur` 만 고른다. 드라이브가 파일 이름을 NFD로 돌려줄 수 있어 NFC로 맞춰 비교.
   `os.remove` 는 드라이브 휴지통으로 간다. 그 밖의 파일은 절대 건드리지 않음.
+- 원본·분류 정보(1.6.0, `backup.originals` 기본 true): `backup_originals` 가 `원본/<id><ext>` 로 복사(크기만 비교 — 드라이브의
+  온라인 전용 파일을 내려받지 않음, 이름이 id 라 relabel·Finder 이동에도 다시 복사 안 함, 지우지 않음). `backup_meta` 가
+  catalog·config·seen·discord_state·분류지침을 `분류정보_<날짜>.zip` 으로 — 보드와 같은 개수만 남김(`meta_files`, NFC 정렬).
+  `backup restore` 는 빈 라이브러리에만: zip 의 catalog·상태·분류지침을 넣고, 설정은 sources·ai·state 빼고 되돌리고, 원본을 catalog 경로로
+  복사(있는 파일은 그대로) → `reindex`(중복 검사 서명) → `build_all`. 시험: 가짜 드라이브에 백업 → 새 라이브러리에 restore → catalog·md5 비교.
 - 막아 둔 것: 백업 폴더가 소스 폴더·라이브러리와 겹치면 `backup setup` 거부, 소스가 백업 폴더와 겹치거나 드라이브 전체면 `sources add` 거부.
 
 ### 구글 드라이브 폴더의 특성
@@ -154,7 +159,6 @@ $RS --home "$H" ingest → 라벨 JSON 작성 → $RS --home "$H" apply labels.j
 
 ## 후보
 - 세로로 긴 이미지 아래 캡션이 이미지 폭에 맞춰 두 줄로 나뉨 — 다듬을 후보
-- 백업은 보드만(이미지 최대 2560px). 원본·`catalog.json` 백업 옵션
 - 아이콘(`.claude-plugin/icon.png`) — 공식 플러그인 디렉터리에 낼 때 필요
 - Gemini 모드는 실제 키로 아직 시험하지 않았다(가짜 서버로만). 첫 실사용 때 `ai test` 와 `auto` 결과를 확인할 것
 - 드라이브를 연결한 Gemini 모드에서 launchd 의 python3 가 드라이브 폴더에 처음 접근할 때 맥이 권한을 물을 수 있음

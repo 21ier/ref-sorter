@@ -3,6 +3,15 @@
 이 플러그인을 **고치거나 기능을 더할 때** 먼저 읽는 문서. (쓰는 법은 SKILL.md, 설치는 README.md)
 저장소: https://github.com/21ier/ref-sorter
 
+## 배포 방침 (2026-11-30 결정, 1.8.0~)
+- 공개 제품, 맥 먼저(윈도우는 반응을 본 뒤). 배포·안내는 **Claude 플러그인 전용**: README·SKILL·소개글에서 Gemini를 뺐고,
+  Claude 없이 쓰는 설치(`install.sh`·`설치.command`)는 저장소에서 지웠다. Gemini 코드(`ai`·`auto`·`schedule`·`setup`)는 엔진에
+  남아 있다 — 관리자 개인 맥이 쓰고(아래 'Claude 먼저'), 예전에 Gemini로 설치한 사용자의 것도 그대로 돈다. 새로 권하지 않는다.
+- 릴리스 단위 배포(태그 `vX.Y.Z` + GitHub 릴리스 노트). 문의는 GitHub Issues 하나. 저장소에 자동 시험(Actions)은 두지 않는다.
+- **main = 배포**: 플러그인 마켓플레이스는 main 을 받으므로, 개발 중 커밋은 main 에 올리지 않는다(로컬에서 고치고 시험).
+  릴리스할 때만 main 에 올리고 바로 태그·릴리스 노트(`gh release create vX.Y.Z --target <커밋> --notes-file …`).
+  예약 작업 템플릿을 바꾼 릴리스는 노트에 "예약 작업 다시 만들기" 안내를 넣는다.
+
 ## 구성
 | 무엇 | 위치 |
 |---|---|
@@ -12,7 +21,7 @@
 | 도우미 바이너리 | `scripts/refimg` 유니버설(arm64+x86_64, macOS 14+), `scripts/refimg.sha256` = 소스 도장. `bin/` 에 두지 않는다(플러그인은 `bin/` 을 PATH에 올림). 도장이 소스와 같으면 그대로 쓰고, 다르면 `swiftc` 로 다시 빌드(실패해도 기존 바이너리가 있으면 계속 씀) |
 | 템플릿 | `templates/분류지침.md` (init 때 라이브러리에 복사 — 사용자가 고치는 사본), `templates/hourly-task.md` (매시간 예약 작업 prompt) |
 | 개발 도구 | `dev/build_refimg.sh` (유니버설 빌드+도장), `dev/mock_discord.py` (가짜 Discord API), `dev/mock_gemini.py` (가짜 Gemini API) |
-| Claude 없이 쓰는 설치 | `install.sh` (터미널 한 줄 `curl …` 을 bash 로 파이프, 받은 폴더에서도 동작), `설치.command` (더블클릭 → install.sh) |
+| (지움, 1.8.0) Claude 없이 쓰는 설치 | `install.sh` (터미널 한 줄 `curl …` 을 bash 로 파이프, 받은 폴더에서도 동작), `설치.command` (더블클릭 → install.sh) |
 
 라이브러리(사용자 데이터)는 플러그인 밖에 있다: 기본 `~/Pictures/레퍼런스` (포인터 `~/.config/refsort/home`) —
 `00_인박스/`, `라이브러리/<분류>/`, `보드/`, `분류지침.md`, `사용법.md`(GUIDE_TEXT로 생성), `.refsort/`(config.json, catalog.json,
@@ -72,7 +81,11 @@ pending.json, seen.json, discord_state.json, display_info.json, previews/, stagi
 - `apply` 뒤 원본을 `_정리됨/` 으로 옮기다 실패해도 멈추지 않는다(다음 `ingest` 가 중복으로 찾아 옮김).
 - 경로에 `/Library/CloudStorage/` 가 있으면 경고에 "드라이브 앱 실행·로그인 확인" 안내가 붙는다(`cloud_hint`).
 
-## Claude 없이: Gemini API 모드
+## Claude 없이: Gemini API 모드 (1.8.0부터 배포 안내에서 뺌 — 관리용)
+- Claude 먼저(1.8.0, `ai first claude`): Claude 예약 작업이 정리하고, launchd 의 `auto` 는 `gemini_cutoff` 로
+  `CLAUDE_GRACE_MIN`(70분) 넘게 대기한 항목만 맡는다. Claude 의 `ingest`·`apply`(auto 가 아닌 호출)는 `state.claude_seen` 을 남기고,
+  그게 `CLAUDE_BUSY_MIN`(20분) 안이면 Gemini 는 쉰다. 이 모드에선 `claude_backup`·`lower_models` 가 꺼진 것처럼 동작한다.
+  `ingest` 는 `자동 정리 담당: Claude` 줄, 알림은 'Claude가 정리하지 못한 … Gemini가 대신'.
 - `setup` (install.sh 가 부름): 엔진을 `~/Library/Application Support/ref-sorter/{scripts,templates}` 에 복사 → PureRef 확인 → `init`
   → `ai_setup`(키 숨김 입력, `pick_gemini_model` 로 키 검증, 키체인 `refsort-gemini-api`) → `install_agent`(launchd) → (선택) 드라이브 `레퍼런스 인박스`·`레퍼런스 백업`.
   다시 실행하면 프로그램만 바뀌고 라이브러리·설정·키는 그대로.
